@@ -83,6 +83,7 @@ From the repository root, run
 ```sh
 cd market
 npm ci
+node hosted/verify-benchmarks.mjs
 npm run build
 node hosted/build.mjs
 node hosted/backend.mjs
