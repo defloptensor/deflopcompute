@@ -72,8 +72,8 @@ small,
 footer {
   color: var(--dim);
 }
-header .social-x { display:grid; place-items:center; flex:0 0 30px; height:40px; }
-header .social-x:hover { color:var(--hot); }
+header .social-link { display:grid; place-items:center; flex:0 0 30px; height:40px; }
+header .social-link:hover { color:var(--hot); }
 header a {
   font-size: 14px;
 }
@@ -497,7 +497,7 @@ dialog::backdrop {
   nav a:nth-of-type(n + 5),
   .runtime,
   .version,
-  header > a:not(.brand, .social-x) {
+  header > a:not(.brand, .social-link) {
     display: none;
   }
   nav a {
@@ -767,3 +767,5 @@ input[type="file"]::file-selector-button {
   font-size: clamp(28px, 7.5cqw, 48px);
 }
 .hero > small { font-size: clamp(10px, 3.3cqw, 12px); }
+
+@media (max-width: 420px) { header { gap: 3px; padding: 0 7px; } header #wallet { padding-inline: 8px; } header .brand img { width: 32px; height: 32px; } }
