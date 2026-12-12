@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/reflopai/reflop/pkg/opset"
+	pb "github.com/reflopai/reflop/pkg/reflopv1"
+	"github.com/reflopai/reflop/server/reflopd/internal/auth"
+)
+
+// A Tier 2 capability the Owner turns off is neither offered as a capability
+// (`reflop status` lists it) nor through its operators.
+func TestCapabilitiesFollowTheOwnersToggles(t *testing.T) {
+	cells := []uint32{}
+	for _, n := range []string{"aten._thnn_fused_lstm_cell.default", "aten._thnn_fused_lstm_cell_backward_impl.default",
+		"aten._thnn_fused_gru_cell.default", "aten._thnn_fused_gru_cell_backward.default"} {
+		o, ok := opset.ByName(n)
+		if !ok || o.Capability != "rnn_fused" {
+			t.Fatalf("%s: %+v %v", n, o, ok)
+		}
+		cells = append(cells, o.ID)
+	}
+	abs, _ := opset.ByName("aten.abs.default")
+	slot := &DeviceSlot{PB: &pb.Device{Kind: pb.DeviceKind_DEVICE_CUDA}, Caps: []string{"linalg", "rnn_fused", "fp8"},
+		Enabled: append([]uint32{abs.ID}, cells...)}
+	for _, on := range []bool{false, true} {
+		s := testServer(8)
+		s.config.Ops.Capabilities["rnn_fused"] = on
+		ready := []*DeviceSlot{slot}
+		s.slots.Store(&ready)
+		c := s.capabilitiesFor(&auth.Identity{Name: "alice"})
+		if got := slices.Contains(c.Capabilities, "rnn_fused"); got != on {
+			t.Errorf("rnn_fused %v: advertised %v (%v)", on, got, c.Capabilities)
+		}
+		for _, id := range cells {
+			if got := slices.Contains(c.EnabledOpIds, id); got != on {
+				t.Errorf("rnn_fused %v: op %d enabled %v", on, id, got)
+			}
+		}
+		if !slices.Contains(c.Capabilities, "linalg") || !slices.Contains(c.EnabledOpIds, abs.ID) {
+			t.Errorf("rnn_fused %v: other capabilities or ops dropped: %v %v", on, c.Capabilities, c.EnabledOpIds)
+		}
+	}
+}
+
+// rnn_sequence off drops reflop.lstm/gru on every slot; rnn_fused off keeps
+// them (the worker then writes the cells out, ADR-077).
+func TestRNNSequenceSwitch(t *testing.T) {
+	var ids []uint32
+	for _, n := range []string{"reflop.lstm.default", "reflop.lstm_backward.default", "reflop.gru.default",
+		"reflop.gru_backward.default"} {
+		o, ok := opset.ByName(n)
+		if !ok || o.Capability != "rnn_sequence" {
+			t.Fatalf("%s: %+v %v", n, o, ok)
+		}
+		ids = append(ids, o.ID)
+	}
+	for _, kind := range []pb.DeviceKind{pb.DeviceKind_DEVICE_CUDA, pb.DeviceKind_DEVICE_CPU} {
+		for _, c := range []struct {
+			key    string
+			on, ok bool
+		}{{"rnn_sequence", false, false}, {"rnn_sequence", true, true}, {"rnn_fused", false, true}} {
+			s := testServer(8)
+			s.config.Ops.Capabilities[c.key] = c.on
+			slot := &DeviceSlot{PB: &pb.Device{Kind: kind}, Caps: []string{"rnn_sequence", "rnn_fused"}, Enabled: ids}
+			for _, id := range ids {
+				if got := slices.Contains(s.filterOps(slot), id); got != c.ok {
+					t.Errorf("%v, %s %v: op %d enabled %v", kind, c.key, c.on, id, got)
+				}
+			}
+		}
+	}
+}
+
+// fused_attention off drops reflop.sdpa on GPU slots only (ADR-071).
+func TestFusedAttentionSwitchIsForGPUs(t *testing.T) {
+	var ids []uint32
+	for _, n := range []string{"reflop.sdpa.default", "reflop.sdpa_backward.default"} {
+		o, ok := opset.ByName(n)
+		if !ok {
+			t.Fatalf("%s missing from the opset", n)
+		}
+		ids = append(ids, o.ID)
+	}
+	for _, kind := range []pb.DeviceKind{pb.DeviceKind_DEVICE_CUDA, pb.DeviceKind_DEVICE_CPU} {
+		for _, on := range []bool{false, true} {
+			s := testServer(8)
+			s.config.Ops.Capabilities["fused_attention"] = on
+			slot := &DeviceSlot{PB: &pb.Device{Kind: kind}, Caps: []string{"fused_attention"}, Enabled: ids}
+			got := s.filterOps(slot)
+			want := on || kind == pb.DeviceKind_DEVICE_CPU
+			for _, id := range ids {
+				if slices.Contains(got, id) != want {
+					t.Errorf("%v, fused_attention %v: op %d enabled %v", kind, on, id, !want)
+				}
+			}
+		}
+	}
+}
+
+// cuda_graphs (ADR-076) reaches GPU workers only, on unless turned off.
+func TestCUDAGraphsSwitch(t *testing.T) {
+	for _, kind := range []pb.DeviceKind{pb.DeviceKind_DEVICE_CUDA, pb.DeviceKind_DEVICE_CPU} {
+		for _, set := range []string{"default", "on", "off"} {
+			s := testServer(8)
+			switch set {
+			case "default":
+				delete(s.config.Ops.Capabilities, "cuda_graphs")
+			case "on", "off":
+				s.config.Ops.Capabilities["cuda_graphs"] = set == "on"
+			}
+			got := s.cudaGraphs(&DeviceSlot{PB: &pb.Device{Kind: kind}})
+			if want := kind == pb.DeviceKind_DEVICE_CUDA && set != "off"; got != want {
+				t.Errorf("%v, cuda_graphs %s: %v, want %v", kind, set, got, want)
+			}
+		}
+	}
+}
+
+// A client that predicts output layouts from the GPU's compute capability
+// says so in OpenSession; the worker must hear it, or it refuses the layouts
+// an older client would get wrong (GH#237).
+func TestCapabilityMetasReachTheWorker(t *testing.T) {
+	s := testServer(8)
+	slot := &DeviceSlot{PB: &pb.Device{Kind: pb.DeviceKind_DEVICE_CUDA}}
+	for _, on := range []bool{false, true} {
+		if got := s.workerInit(&Session{Device: slot, capabilityMetas: on}, true).CapabilityMetas; got != on {
+			t.Fatalf("capability_metas %v reached the worker as %v", on, got)
+		}
+	}
+}

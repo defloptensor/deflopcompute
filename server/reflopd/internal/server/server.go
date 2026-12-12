@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package server is reflopd's daemon: listeners, authentication, sessions,
+// workers, rails, Owner controls and audit (PLAN.md §9).
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/reflopai/reflop/pkg/opset"
+	pb "github.com/reflopai/reflop/pkg/reflopv1"
+	"github.com/reflopai/reflop/server/reflopd/internal/audit"
+	"github.com/reflopai/reflop/server/reflopd/internal/auth"
+	"github.com/reflopai/reflop/server/reflopd/internal/buildinfo"
+	"github.com/reflopai/reflop/server/reflopd/internal/cgroup"
+	"github.com/reflopai/reflop/server/reflopd/internal/config"
+	"github.com/reflopai/reflop/server/reflopd/internal/gpu"
+	"github.com/reflopai/reflop/server/reflopd/internal/paths"
+	"github.com/reflopai/reflop/server/reflopd/internal/rails"
+	"github.com/reflopai/reflop/server/reflopd/internal/runtime"
+	"github.com/reflopai/reflop/server/reflopd/internal/sandbox"
+	"github.com/reflopai/reflop/server/reflopd/internal/store"
+	"github.com/reflopai/reflop/server/reflopd/internal/supervisor"
+	"github.com/reflopai/reflop/server/reflopd/internal/usage"
+)
+
+// DeviceSlot is one device this server exposes.
+type DeviceSlot struct {
+	PB      *pb.Device
+	Name    string
+	GPU     *gpu.GPU // nil for CPU
+	Nodes   []string
+	Info    *pb.DeviceInfo
+	Enabled []uint32
+	Caps    []string
+	Runtime *pb.RuntimeInfo
+}
+
+// Options configure a Server.
+type Options struct {
+	Layout              paths.Layout
+	AcceptWeakIsolation bool
+	Log                 *log.Logger
+	Listen              []string // overrides config
+	GPUs                []string // physical indexes or UUIDs, overrides config
+	RuntimeVariant      string
+	SkipProbe           bool // tests: do not spawn probe workers
+}
+
+// Server is the reflopd daemon.
+type Server struct {
+	layout    paths.Layout
+	opts      Options
+	cfgMu     sync.RWMutex
+	config    config.Config
+	key       *auth.ServerKey
+	ids       *auth.Store
+	audit     *audit.Log
+	usage     *usage.Ledger
+	baselines *baselineCache // native baselines for `reflop test` (baseline.go)
+	store     *store.Store
+	runtime   runtime.Installed
+	workerDir string
+	gpuInfo   gpu.Info
+	gpuIndex  map[string]int // stable GPU UUID → physical index, for showing names
+	cg        *cgroup.Manager
+	userNS    bool
+	slots     atomic.Pointer[[]*DeviceSlot] // probed slots only; replaced, never modified
+	logger    *log.Logger
+
+	// GPUs whose startup probe failed because their memory was full. They
+	// are not served (an unprobed slot has no operator table to filter)
+	// until retryPending probes them.
+	pendingMu sync.Mutex
+	allSlots  []*DeviceSlot // every slot, in order
+	pending   map[*DeviceSlot]bool
+	probing   atomic.Bool
+	lastRetry time.Time
+
+	mu           sync.Mutex
+	sessions     map[string]*Session
+	conns        map[*clientConn]bool
+	nconns       int            // accepted and not yet closed, authenticated or not
+	preauth      map[string]int // unauthenticated connections per source address
+	fails        failLimiter
+	paused       atomic.Bool
+	heldBytes    atomic.Int64 // requests held during a pause, all sessions (held.go)
+	ramErrLogged atomic.Bool
+	yielding     atomic.Bool
+	events       *broadcaster
+	throttles    map[string]*bucket
+
+	// Pause and resume ordering (control.go). pauseMu orders the decisions
+	// and the writes of paused; suspendMu serializes the slow work that
+	// carries them out (suspending and resuming workers).
+	pauseMu    sync.Mutex
+	decision   uint64 // the newest pause or resume decision
+	lastPause  uint64
+	lastResume uint64
+	suspendMu  sync.Mutex
+
+	// Disk bytes reserved by snapshot and checkpoint writes in progress.
+	diskMu       sync.Mutex
+	diskReserved uint64
+	idReserved   map[string]uint64
+
+	// RAM checkpoints (ramckpt.go): bytes held by complete ones and
+	// reserved by writes in progress; sessions whose RAM checkpoint is
+	// being written to disk.
+	ramMu       sync.Mutex
+	ramHeld     uint64
+	ramReserved uint64
+	persisting  map[string]chan struct{}
+	persistWG   sync.WaitGroup
+
+	listeners []net.Listener
+	started   time.Time
+}
+
+// New prepares a server (no listening yet).
+func New(opts Options) (*Server, error) {
+	l := opts.Layout
+	if err := l.Ensure(); err != nil {
+		return nil, err
+	}
+	cfg, err := config.Load(l.ConfigFile(), filepath.Join(l.State, "settings.json"))
+	if err != nil {
+		return nil, err
+	}
+	if opts.AcceptWeakIsolation {
+		cfg.Sandbox.AcceptWeakIsolation = true
+	}
+	key, err := auth.LoadOrCreateServerKey(l.ServerKey(), l.ServerCert())
+	if err != nil {
+		return nil, err
+	}
+	ids, err := auth.Open(l.Identities())
+	if err != nil {
+		return nil, err
+	}
+	al, err := audit.Open(l.Audit(), cfg.Audit.RetentionDays)
+	if err != nil {
+		return nil, err
+	}
+	ul, err := usage.Open(filepath.Join(l.State, "usage.json"), l.Audit(), ids.All)
+	if err != nil {
+		return nil, err
+	}
+	logger := opts.Log
+	if logger == nil {
+		logger = log.New(os.Stderr, "reflopd: ", log.LstdFlags)
+	}
+	s := &Server{layout: l, opts: opts, config: cfg, key: key, ids: ids, audit: al, usage: ul, logger: logger,
+		sessions: map[string]*Session{}, conns: map[*clientConn]bool{}, preauth: map[string]int{}, events: newBroadcaster(),
+		throttles: map[string]*bucket{}, started: time.Now(), idReserved: map[string]uint64{},
+		persisting: map[string]chan struct{}{}}
+	s.baselines = newBaselineCache(s.baselinesFile())
+	s.store = store.New(l.Store(), int64(cfg.Limits.UploadChunkBytes), cfg.Limits.MaxTensorNumel,
+		func() config.Rails { return s.cfg().Rails },
+		func(name string) uint64 { return uint64(s.quotaByID(name).StorageBytes) })
+	return s, nil
+}
+
+func (s *Server) cfg() config.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.config
+}
+
+func (s *Server) logf(format string, args ...any) { s.logger.Printf(format, args...) }
+
+// shown is how the Owner sees an identity's name: alice@gpu0 rather than
+// alice@<gpu-uuid> (ADR-101). Guests and the audit log keep the stored name.
+func (s *Server) shown(name string) string { return auth.ShortName(name, s.gpuIndex) }
+
+// workerLog is where a worker's stderr lines go. Probe and self-test
+// workers are quiet: one that fails to start carries its last lines in its
+// error, and a GPU that is full would otherwise log them at every retry.
+func (s *Server) workerLog(sess *Session) func(string, ...any) {
+	if sess.quiet {
+		return nil
+	}
+	return s.logf
+}
+
+// Reload re-reads identities and runtime-changeable settings.
+func (s *Server) Reload() error {
+	cfg, err := config.Load(s.layout.ConfigFile(), filepath.Join(s.layout.State, "settings.json"))
+	if err != nil {
+		return err
+	}
+	if s.opts.AcceptWeakIsolation {
+		cfg.Sandbox.AcceptWeakIsolation = true
+	}
+	s.cfgMu.Lock()
+	s.config = cfg
+	s.cfgMu.Unlock()
+	if err := s.ids.Reload(); err != nil {
+		return err
+	}
+	// A deleted identity's usage is forgotten (ADR-101); the audit log
+	// keeps its history.
+	if err := s.usage.Forget(); err != nil {
+		s.logf("usage ledger: %v", err)
+	}
+	// Revoked identities lose their sessions immediately (§15.1).
+	s.mu.Lock()
+	var kill []*Session
+	for _, sess := range s.sessions {
+		if !s.ids.IsActive(sess.Identity.ID) {
+			kill = append(kill, sess)
+		}
+	}
+	var drop []*clientConn
+	for c := range s.conns {
+		if c.identity != nil && !s.ids.IsActive(c.identity.ID) {
+			drop = append(drop, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, sess := range kill {
+		go sess.closeFinal("identity revoked")
+	}
+	for _, c := range drop {
+		c.close()
+	}
+	return nil
+}
+
+// Prepare detects hardware, picks the installed runtime and probes devices.
+func (s *Server) Prepare(ctx context.Context) error {
+	s.gpuInfo = gpu.Detect()
+	s.gpuIndex = map[string]int{}
+	for _, g := range s.gpuInfo.GPUs {
+		if u := g.StableUUID(); u != "" {
+			s.gpuIndex[u] = g.Index
+		}
+	}
+	selected, err := gpu.Select(s.gpuInfo, s.opts.GPUs, s.cfg().Devices.CUDA)
+	if err != nil {
+		return err
+	}
+	lock, err := runtime.Load()
+	if err != nil {
+		return err
+	}
+	variant := s.opts.RuntimeVariant
+	if variant == "" {
+		variant = os.Getenv("REFLOP_RUNTIME_VARIANT")
+	}
+	choice, err := lock.Choose(selected, variant)
+	if err != nil {
+		return err
+	}
+	if choice.Variant == "cpu" && len(s.opts.GPUs) > 0 {
+		return fmt.Errorf("the selected GPUs cannot be served with the CPU runtime")
+	}
+	arch, err := runtime.Arch()
+	if err != nil {
+		return err
+	}
+	inst, ok := runtime.Find(s.layout.Runtime, lock.ID(choice.Variant, arch))
+	if !ok {
+		return fmt.Errorf("the %s compute runtime is not installed; run `reflopd up` (or `reflopd runtime install`)", choice.Variant)
+	}
+	s.runtime = inst
+	wd, err := runtime.EnsureWorker(s.layout.Runtime)
+	if err != nil {
+		return fmt.Errorf("worker package: %w", err)
+	}
+	s.workerDir = wd
+	// Only manage cgroups inside a scope or unit that belongs to reflopd
+	// (never the shell's own scope, which other processes share).
+	if os.Getenv("REFLOP_SCOPED") == "" {
+		s.logf("cgroup rails: not running in a reflopd scope or unit (falling back to RLIMIT_NPROC and memory polling)")
+	} else if cg, err := cgroup.Setup(); err == nil {
+		s.cg = cg
+	} else {
+		s.logf("cgroup rails: %v (falling back to RLIMIT_NPROC and memory polling)", err)
+	}
+	if s.cfg().Sandbox.TryUserNamespaces {
+		s.userNS = supervisor.UserNSAvailable()
+	}
+	all := s.buildSlots(choice.Variant, selected.GPUs)
+	s.allSlots = all
+	if s.opts.SkipProbe {
+		s.slots.Store(&all)
+		return nil
+	}
+	s.pending = map[*DeviceSlot]bool{}
+	s.lastRetry = time.Now()
+	for _, slot := range all {
+		if err := s.probe(ctx, slot); err != nil {
+			if gpuFull(slot, err) {
+				// The Owner's own programs hold the GPU. Serve the other
+				// devices now and this one once a probe succeeds.
+				s.logf("device %s: %s. Not serving it until its memory is free (checked every %s)",
+					slot.Name, gpuFullNote(slot, gpu.MemoryUse), probeRetryInterval)
+				s.pending[slot] = true
+				continue
+			}
+			return fmt.Errorf("probe %s: %w", slot.Name, err)
+		}
+	}
+	s.publishSlots()
+	return nil
+}
+
+// probeRetryInterval is how often a GPU that was full at startup is probed again.
+const probeRetryInterval = 30 * time.Second
+
+// devices returns the slots being served.
+func (s *Server) devices() []*DeviceSlot {
+	if p := s.slots.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// publishSlots makes every slot that is not pending visible, in order. A
+// slot's fields are complete before it is published and never change after.
+func (s *Server) publishSlots() {
+	var ready []*DeviceSlot
+	for _, sl := range s.allSlots {
+		if !s.pending[sl] {
+			ready = append(ready, sl)
+		}
+	}
+	s.slots.Store(&ready)
+}
+
+// pendingDevices names the GPUs waiting for memory.
+func (s *Server) pendingDevices() []string {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	var out []string
+	for _, sl := range s.allSlots {
+		if s.pending[sl] {
+			out = append(out, sl.Name)
+		}
+	}
+	return out
+}
+
+// retryPending probes the GPUs that were full at startup, at most once per
+// probeRetryInterval and one at a time, and serves those that now work. It
+// runs from the monitor, never because of a Guest request.
+func (s *Server) retryPending(ctx context.Context) {
+	s.pendingMu.Lock()
+	due := len(s.pending) > 0 && time.Since(s.lastRetry) >= probeRetryInterval
+	if due {
+		s.lastRetry = time.Now()
+	}
+	s.pendingMu.Unlock()
+	if !due || !s.probing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.probing.Store(false)
+		s.pendingMu.Lock()
+		var todo []*DeviceSlot
+		for _, sl := range s.allSlots {
+			if s.pending[sl] {
+				todo = append(todo, sl)
+			}
+		}
+		s.pendingMu.Unlock()
+		for _, sl := range todo {
+			if err := s.probe(ctx, sl); err != nil {
+				if !gpuFull(sl, err) {
+					s.logf("device %s: probe failed: %v; not serving it", sl.Name, firstLine(err.Error()))
+				}
+				continue
+			}
+			s.pendingMu.Lock()
+			delete(s.pending, sl)
+			s.publishSlots()
+			s.pendingMu.Unlock()
+			s.logf("device %s: GPU memory is free again; serving it", sl.Name)
+		}
+	}()
+}
+
+func (s *Server) buildSlots(variant string, selected []gpu.GPU) []*DeviceSlot {
+	cfg := s.cfg()
+	var slots []*DeviceSlot
+	if variant != "cpu" {
+		for idx, g := range selected {
+			slots = append(slots, &DeviceSlot{
+				PB:    &pb.Device{Kind: pb.DeviceKind_DEVICE_CUDA, Index: uint32(idx)},
+				Name:  fmt.Sprintf("cuda:%d (%s)", idx, g.Name),
+				GPU:   &g,
+				Nodes: gpu.DeviceNodes([]gpu.GPU{g}, s.gpuInfo.WSL),
+			})
+		}
+	}
+	if cfg.Devices.CPU || len(slots) == 0 {
+		slots = append(slots, &DeviceSlot{PB: &pb.Device{Kind: pb.DeviceKind_DEVICE_CPU}, Name: "cpu"})
+	}
+	return slots
+}
+
+func (s *Server) slotFor(d *pb.Device) *DeviceSlot {
+	return s.slotForIdentity(d, "")
+}
+
+func (s *Server) slotForIdentity(d *pb.Device, uuid string) *DeviceSlot {
+	var cpu *DeviceSlot
+	for _, sl := range s.devices() {
+		if !sl.allowed(uuid) {
+			continue
+		}
+		if d == nil && sl.PB.Kind == pb.DeviceKind_DEVICE_CUDA {
+			return sl
+		}
+		if d != nil && sl.PB.Kind == d.Kind && sl.PB.Index == d.Index {
+			return sl
+		}
+		if sl.PB.Kind == pb.DeviceKind_DEVICE_CPU {
+			cpu = sl
+		}
+	}
+	if d == nil && uuid == "" {
+		return cpu
+	}
+	return nil
+}
+
+func (slot *DeviceSlot) allowed(uuid string) bool {
+	if uuid == "" {
+		return true
+	}
+	return slot != nil && (slot.PB.Kind == pb.DeviceKind_DEVICE_CPU ||
+		(slot.PB.Kind == pb.DeviceKind_DEVICE_CUDA && slot.GPU != nil && slot.GPU.StableUUID() == uuid))
+}
+
+// enabledFor filters a device's op table by Owner settings.
+func (s *Server) enabledFor(slot *DeviceSlot) []uint32 {
+	return slot.Enabled
+}
+
+// probe starts one worker to learn the device's capabilities.
+func (s *Server) probe(ctx context.Context, slot *DeviceSlot) error {
+	sess := &Session{Device: slot, srv: s, seed: 0, numerics: s.allowedNumerics(nil), quiet: true}
+	copy(sess.ID[:], []byte("probe-"+slot.PB.Kind.String()))
+	w, err := s.spawnWorker(ctx, sess)
+	if err != nil {
+		return err
+	}
+	defer func() { w.Kill("probe done"); <-w.Done() }()
+	slot.Info = w.Ready.Devices[0]
+	slot.Caps = w.Ready.Capabilities
+	slot.Runtime = w.Ready.RuntimeInfo
+	slot.Enabled = w.Ready.EnabledOpIds
+	s.logf("device %s: %d operators, capabilities %v, sandbox %v", slot.Name, len(slot.Enabled), slot.Caps,
+		describeSandbox(w))
+	return nil
+}
+
+func describeSandbox(w *supervisor.Worker) string {
+	r := w.Ready.GetSandbox()
+	parts := []string{}
+	if r.GetNoNewPrivs() {
+		parts = append(parts, "no_new_privs")
+	}
+	if w.Report.Landlock {
+		parts = append(parts, fmt.Sprintf("landlock(abi %d)", w.Report.LandlockABI))
+	}
+	if r.GetSeccomp() {
+		parts = append(parts, "seccomp")
+	}
+	if w.Spec.UserNS {
+		parts = append(parts, "userns+netns")
+	}
+	if w.Spec.CG != nil {
+		parts = append(parts, "cgroup")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// AcceptsWeakIsolation reports whether the Owner allowed serving Guests
+// without the full worker sandbox (flag or config).
+func (s *Server) AcceptsWeakIsolation() bool { return s.cfg().Sandbox.AcceptWeakIsolation }
+
+// sandboxMissingLayers is a variable so tests can fake a kernel without a layer.
+var sandboxMissingLayers = sandbox.MissingLayers
+
+// missingIsolation lists the sandbox layers that keep reflopd from serving
+// Guests: none when every layer works or the Owner accepted weak isolation.
+func (s *Server) missingIsolation() []string {
+	if s.cfg().Sandbox.AcceptWeakIsolation {
+		return nil
+	}
+	return sandboxMissingLayers()
+}
+
+// workerInit is what a session's worker starts with, all but its host
+// memory budget.
+func (s *Server) workerInit(sess *Session, requireSeccomp bool) *pb.WorkerInit {
+	slot := sess.Device
+	init := &pb.WorkerInit{
+		SessionId: sess.ID[:], Device: slot.PB, Seed: sess.seed, Numerics: sess.numerics,
+		Limits: s.limits(), RequireSeccomp: requireSeccomp, CapabilityMetas: sess.capabilityMetas,
+	}
+	if slot.Enabled != nil {
+		init.EnabledOpIds = s.filterOps(slot)
+	}
+	init.CudaGraphs = s.cudaGraphs(slot)
+	if sess.Identity.Name != "" {
+		q := s.quota(sess.Identity.Name)
+		init.DeviceMemoryQuotaBytes = uint64(q.DeviceMemoryBytes)
+		init.ExecuteFlopsQuota = q.ExecuteFLOPs
+	}
+	return init
+}
+
+// spawnWorker starts a sandboxed worker for a session.
+func (s *Server) spawnWorker(ctx context.Context, sess *Session) (*supervisor.Worker, error) {
+	cfg := s.cfg()
+	slot := sess.Device
+	// A Guest's worker never starts without a layer (ADR-082), even if the
+	// session gate were bypassed. The Owner's own probe and self-test
+	// workers run no Guest input and use every layer the kernel has.
+	strict := !cfg.Sandbox.AcceptWeakIsolation
+	guest := strict && sess.Identity.ID != ""
+	init := s.workerInit(sess, guest || strict && sandbox.SeccompAvailable())
+	m, err := rails.Memory()
+	if err != nil {
+		return nil, fmt.Errorf("the host RAM safety rail cannot read memory use (%v); not starting a worker", err)
+	}
+	// What this worker may use: the pool's free headroom now. (WorkerBudget
+	// is for all workers together; others already use part of it.)
+	headroom := workerHeadroom(rails.WorkerBudget(cfg.Rails, m, s.workersMemory()), s.workersMemory())
+	init.HostMemoryBudgetBytes = max(headroom, minWorkerMemory)
+	var uuids []string
+	if slot.GPU != nil {
+		uuids = []string{slot.GPU.UUID}
+		if slot.GPU.UUID == "" {
+			uuids = []string{fmt.Sprint(slot.GPU.Index)}
+		}
+	}
+	name := sess.hex()
+	scratch := s.layout.SessionScratch(name)
+	spec := supervisor.Spec{
+		Name: name, Python: s.runtime.PythonBin(), RuntimeDir: s.runtime.Dir, WorkerDir: s.workerDir, Scratch: scratch,
+		GPUUUIDs: uuids, DeviceNodes: slot.Nodes, WSL: s.gpuInfo.WSL, Init: init,
+		UserNS: s.userNS, CG: s.cg, MaxPIDs: cfg.Rails.MaxPIDs, MemoryMax: max(headroom, minWorkerMemory),
+		RequireLandlock: guest || strict && sandbox.LandlockABI() > 0,
+		FSize:           rails.DiskBudget(cfg.Rails, s.layout.State),
+		MaxFrame:        uint32(cfg.Limits.MaxFrameBytes) + 1<<20,
+		Log:             s.workerLog(sess),
+		TestProbe:       os.Getenv("REFLOP_TEST_PROBE"),
+	}
+	if spec.FSize == 0 {
+		spec.FSize = 1 << 20
+	}
+	// The filter needs the worker's pid, so it is built right after fork.
+	w, err := supervisor.SpawnWithFilter(ctx, spec, func(pid int) ([]byte, error) {
+		if !sandbox.SeccompAvailable() {
+			return nil, nil
+		}
+		f, err := sandbox.Policy{SelfPID: pid}.Filter()
+		if err != nil {
+			if init.RequireSeccomp {
+				// Fail closed (SEC_SWEEP M2): never start a worker without the filter.
+				return nil, fmt.Errorf("seccomp filter: %w", err)
+			}
+			s.logf("seccomp filter: %v (accept_weak_isolation is set; starting without it)", err)
+			return nil, nil
+		}
+		return sandbox.Encode(f), nil
+	})
+	if err != nil {
+		os.RemoveAll(scratch)
+		return nil, err
+	}
+	return w, nil
+}
+
+var fusedAttentionOps = map[string]bool{"reflop.sdpa.default": true, "reflop.sdpa_backward.default": true}
+
+func (s *Server) filterOps(slot *DeviceSlot) []uint32 {
+	cfg := s.cfg()
+	disabled := map[string]bool{}
+	for _, n := range cfg.Ops.Disabled {
+		disabled[n] = true
+	}
+	var out []uint32
+	for _, id := range slot.Enabled {
+		o, _ := opset.ByID(id)
+		name := o.Name
+		if disabled[name] {
+			continue
+		}
+		if c := o.Capability; c != "" {
+			if on, ok := cfg.Ops.Capabilities[c]; ok && !on {
+				continue
+			}
+		}
+		// On a GPU, reflop.sdpa runs the flash and efficient attention
+		// kernels (ADR-071), so the Owner's fused_attention switch turns it
+		// off there; CPU sessions keep it (CPU flash was always allowed).
+		if fusedAttentionOps[name] && slot.PB != nil && slot.PB.Kind == pb.DeviceKind_DEVICE_CUDA {
+			if on, ok := cfg.Ops.Capabilities["fused_attention"]; ok && !on {
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// cudaGraphs is whether a worker on this slot may replay captured programs
+// as CUDA graphs: GPU slots only, on unless the Owner turned it off (ADR-076).
+func (s *Server) cudaGraphs(slot *DeviceSlot) bool {
+	if slot.PB == nil || slot.PB.Kind != pb.DeviceKind_DEVICE_CUDA {
+		return false
+	}
+	on, ok := s.cfg().Ops.Capabilities["cuda_graphs"]
+	return on || !ok
+}
+
+func (s *Server) limits() *pb.Limits {
+	cfg := s.cfg()
+	l := cfg.Limits
+	m, _ := rails.Memory()
+	return &pb.Limits{
+		MaxFrameBytes: uint64(l.MaxFrameBytes), MaxNodes: l.MaxNodes, MaxGraphInputs: l.MaxGraphInputs,
+		MaxDims: l.MaxDims, MaxTensorNumel: l.MaxTensorNumel, MaxInlineTensorBytes: uint64(l.MaxInlineTensorBytes),
+		MaxConstantBytes: uint64(l.MaxConstantBytes), MaxFetchBytes: uint64(l.MaxFetchBytes),
+		MaxListLength: l.MaxListLength, UploadChunkBytes: uint64(l.UploadChunkBytes),
+		MaxHandlesPerSession: l.MaxHandlesPerSession, MaxGraphsPerSession: l.MaxGraphsPerSession,
+		MaxManifestBytes:   uint64(l.MaxManifestBytes),
+		DiskFreeFloorBytes: uint64(cfg.Rails.DiskFreeFloorBytes), DiskFreeFloorPercent: cfg.Rails.DiskFreeFloorPercent,
+		HostRamFloorBytes: rails.RAMFloor(cfg.Rails, m.Total),
+	}
+}
+
+func (s *Server) capabilitiesFor(id *auth.Identity) *pb.ServerCapabilities {
+	c := &pb.ServerCapabilities{ProtocolVersions: []uint32{ProtocolVersion}, OpsetVersions: []uint32{1}}
+	toggles := s.cfg().Ops.Capabilities
+	seen := map[string]bool{}
+	for _, slot := range s.devices() {
+		if !slot.allowed(id.GPUUUID) {
+			continue
+		}
+		if len(c.Devices) == 0 {
+			c.EnabledOpIds = s.filterOps(slot)
+			if slot.Runtime != nil {
+				c.RuntimeInfo = proto.CloneOf(slot.Runtime)
+			}
+		}
+		if slot.Info != nil {
+			c.Devices = append(c.Devices, slot.Info)
+		} else {
+			c.Devices = append(c.Devices, &pb.DeviceInfo{Device: slot.PB, Name: slot.Name})
+		}
+		for _, k := range slot.Caps {
+			// A capability the Owner turned off is not offered, like its
+			// operators (filterOps): the worker reports what the device
+			// supports, not what the Owner allows.
+			if on, ok := toggles[k]; ok && !on {
+				continue
+			}
+			if !seen[k] {
+				seen[k] = true
+				c.Capabilities = append(c.Capabilities, k)
+			}
+		}
+	}
+	c.Capabilities = append(c.Capabilities, "usage", "snapshots", "checkpoints", "native_baseline", "keep_checkpoint")
+	if ck := s.cfg().Checkpoints; ck.Enabled {
+		c.CheckpointIntervalS = uint64(ck.GuestInterval() / time.Second)
+		c.CheckpointDiskIntervalS = uint64(time.Duration(ck.Interval) / time.Second)
+	}
+	if c.RuntimeInfo == nil {
+		c.RuntimeInfo = &pb.RuntimeInfo{}
+	}
+	c.RuntimeInfo.ReflopdVersion = buildinfo.Version
+	c.RuntimeInfo.DriverVersion = s.gpuInfo.Driver
+	c.RuntimeInfo.RuntimeVariant = s.runtime.Marker.Variant
+	c.Numerics = s.allowedNumerics(nil)
+	c.Limits = s.limits()
+	q := s.quota(id.Name)
+	c.Limits.QuotaDeviceMemoryBytes = uint64(q.DeviceMemoryBytes)
+	c.Limits.QuotaMaxSessions = q.MaxSessions
+	c.Limits.QuotaExecuteWallMs = q.ExecuteWallMS
+	c.Limits.QuotaExecuteFlops = q.ExecuteFLOPs
+	c.Limits.QuotaStorageBytes = uint64(q.StorageBytes)
+	c.Limits.QuotaUploadBytesPerSec = uint64(q.UploadBytesPerSec)
+	return c
+}
+
+// enabledOpsFor returns the op ids enabled on a given device for clients.
+func (s *Server) enabledOpsFor(d *pb.Device) []uint32 {
+	if slot := s.slotFor(d); slot != nil {
+		return s.filterOps(slot)
+	}
+	return nil
+}
+
+// allowedNumerics applies the Owner's allowlist to a client request.
+func (s *Server) allowedNumerics(req *pb.Numerics) *pb.Numerics {
+	n := s.cfg().Numerics
+	out := &pb.Numerics{Tf32Matmul: n.TF32Matmul, Tf32Cudnn: n.TF32CuDNN, Deterministic: n.Deterministic, CudnnBenchmark: n.CuDNNBenchmark}
+	if req != nil {
+		// All four switches only trade speed for precision or reproducibility
+		// within the Guest's own session, so clients may set them.
+		out.Tf32Matmul = req.Tf32Matmul
+		out.Tf32Cudnn = req.Tf32Cudnn
+		out.Deterministic = req.Deterministic
+		out.CudnnBenchmark = req.CudnnBenchmark
+	}
+	return out
+}
+
+func (s *Server) quota(name string) config.Quota { return s.cfg().Quotas[name] }
+
+func (s *Server) quotaByID(idHex string) config.Quota {
+	for _, id := range s.ids.List() {
+		if id.ID == idHex {
+			return s.quota(id.Name)
+		}
+	}
+	return config.Quota{}
+}
+
+// ---------------------------------------------------------------- registry
+
+func (s *Server) addSession(sess *Session) {
+	s.mu.Lock()
+	s.sessions[sess.hex()] = sess
+	s.mu.Unlock()
+}
+
+func (s *Server) removeSession(sess *Session) {
+	s.mu.Lock()
+	delete(s.sessions, sess.hex())
+	s.mu.Unlock()
+}
+
+func (s *Server) countSessions(idHex string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, sess := range s.sessions {
+		if sess.Identity.ID == idHex {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) addConn(c *clientConn) {
+	s.mu.Lock()
+	s.conns[c] = true
+	s.mu.Unlock()
+}
+
+func (s *Server) removeConn(c *clientConn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+	s.events.unsubscribe(c)
+}
+
+func (s *Server) allSessions() []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Session, 0, len(s.sessions))
+	for _, x := range s.sessions {
+		out = append(out, x)
+	}
+	return out
+}
+
+func (s *Server) workersMemory() uint64 {
+	if s.cg != nil {
+		return s.cg.MemoryCurrent()
+	}
+	var n uint64
+	for _, sess := range s.allSessions() {
+		if sess.worker != nil {
+			n += sess.worker.Memory()
+		}
+	}
+	return n
+}
+
+// ---------------------------------------------------------------- serving
+
+// TLSConfig is the daemon-mode TLS configuration.
+func (s *Server) TLSConfig() *tls.Config {
+	return &tls.Config{
+		Certificates: []tls.Certificate{s.key.Cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"reflop/1"},
+		ClientAuth:   tls.NoClientCert, // clients authenticate inside the channel (ADR-006)
+	}
+}
+
+// Listen opens the TCP listeners and the internal sockets.
+func (s *Server) Listen() error {
+	addrs := s.cfg().Listen
+	if len(s.opts.Listen) > 0 {
+		addrs = s.opts.Listen
+	}
+	for _, a := range addrs {
+		ln, err := tls.Listen("tcp", a, s.TLSConfig())
+		if err != nil {
+			s.closeListeners()
+			return fmt.Errorf("listen %s: %w", a, err)
+		}
+		s.listeners = append(s.listeners, ln)
+		s.logf("listening on %s (TLS 1.3)", ln.Addr())
+		if !isLoopback(a) {
+			s.logf("warning: %s is reachable from the network; prefer a Tailscale/WireGuard address", a)
+		}
+	}
+	return nil
+}
+
+func isLoopback(addr string) bool {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(h)
+	return h == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+func (s *Server) closeListeners() {
+	for _, ln := range s.listeners {
+		ln.Close()
+	}
+}
+
+// Addrs returns the bound listener addresses.
+func (s *Server) Addrs() []string {
+	var out []string
+	for _, ln := range s.listeners {
+		out = append(out, ln.Addr().String())
+	}
+	return out
+}
+
+// Fingerprint is the server key fingerprint.
+func (s *Server) Fingerprint() [32]byte { return s.key.Fingerprint }
+
+// Serve accepts connections until ctx is done.
+func (s *Server) Serve(ctx context.Context) error {
+	ctl, err := s.listenControl()
+	if err != nil {
+		return err
+	}
+	bridge, err := s.listenBridge()
+	if err != nil {
+		ctl.Close()
+		return err
+	}
+	go s.monitor(ctx)
+	usageCtx, stopUsage := context.WithCancel(context.Background())
+	usageDone := make(chan struct{})
+	go func() {
+		s.usage.Run(usageCtx, 30*time.Second)
+		close(usageDone)
+	}()
+	go s.acceptControl(ctx, ctl)
+	go s.acceptBridge(ctx, bridge)
+	var wg sync.WaitGroup
+	for _, ln := range s.listeners {
+		wg.Add(1)
+		go func(ln net.Listener) {
+			defer wg.Done()
+			s.acceptTLS(ctx, ln)
+		}(ln)
+	}
+	<-ctx.Done()
+	s.events.publish(pb.Event_KIND_SHUTDOWN, "reflopd is shutting down")
+	s.events.flush(shutdownEventWait)
+	s.closeListeners()
+	ctl.Close()
+	bridge.Close()
+	os.Remove(s.layout.ControlSocket())
+	os.Remove(s.bridgePath())
+	for _, sess := range s.allSessions() {
+		sess.close("reflopd stopped")
+	}
+	// Ending the workers wrote their RAM checkpoints out (ADR-061).
+	if !s.waitAllPersists(persistWait) {
+		s.logf("stopping before every RAM checkpoint reached the disk (waited %s)", persistWait)
+	}
+	s.mu.Lock()
+	for c := range s.conns {
+		c.rw.Close()
+	}
+	s.mu.Unlock()
+	wg.Wait()
+	stopUsage()
+	<-usageDone
+	s.audit.Close()
+	return nil
+}
+
+func (s *Server) acceptTLS(ctx context.Context, ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		// The slot is taken before the TLS handshake, so connections that
+		// never authenticate still count against max_connections (M1).
+		adm := s.admit(conn.RemoteAddr().String(), true)
+		if adm == nil {
+			conn.Close()
+			continue
+		}
+		go func() {
+			defer adm.release()
+			tc := conn.(*tls.Conn)
+			tc.SetDeadline(time.Now().Add(15 * time.Second))
+			if err := tc.HandshakeContext(ctx); err != nil {
+				conn.Close()
+				return
+			}
+			tc.SetDeadline(time.Time{})
+			s.handleConn(tc, "tls", conn.RemoteAddr().String(), "", adm)
+		}()
+	}
+}
+
+// ServeStdio handles one SSH pipe connection in this process's stdio by
+// bridging it to the running daemon (PLAN.md §15.4).
+func ServeStdio(layout paths.Layout, identityID string, stdin io.Reader, stdout io.Writer) error {
+	return bridgeStdio(layout, identityID, stdin, stdout)
+}
+
+func firstLine(s string) string { l, _, _ := strings.Cut(s, "\n"); return l }

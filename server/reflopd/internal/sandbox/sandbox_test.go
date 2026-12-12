@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package sandbox
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	childEnv     = "REFLOP_SECCOMP_CHILD"
+	childFileEnv = "REFLOP_SECCOMP_CHILD_FILE"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv(childEnv) == "1" {
+		os.Exit(seccompChild())
+	}
+	switch os.Getenv(daemonChildEnv) {
+	case "filter":
+		os.Exit(daemonFilterChild())
+	case "partly":
+		os.Exit(partlySandboxedChild())
+	}
+	os.Exit(m.Run())
+}
+
+// seccompChild installs the worker filter (TSYNC) and checks syscalls.
+func seccompChild() int {
+	runtime.LockOSThread()
+	// An Owner file the worker can name: metadata changes on it must fail.
+	// Every check below is a no-op if it wrongly succeeds (same mode, same
+	// mask, a read-only prlimit), so a hole never disturbs the test runner.
+	ownerFile := os.Getenv(childFileEnv)
+	ownerFd, err := unix.Open(ownerFile, unix.O_RDONLY, 0)
+	if err != nil {
+		fmt.Println("open owner file:", err)
+		return 2
+	}
+	var ppidMask unix.CPUSet
+	if err := unix.SchedGetaffinity(os.Getppid(), &ppidMask); err != nil {
+		fmt.Println("sched_getaffinity(ppid):", err)
+		return 2
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		fmt.Println("nnp:", err)
+		return 2
+	}
+	f, err := Policy{SelfPID: os.Getpid()}.Filter()
+	if err != nil {
+		fmt.Println(err)
+		return 2
+	}
+	fp := sockFprog{Len: uint16(len(f)), Filter: &f[0]}
+	if _, _, e := unix.Syscall(unix.SYS_SECCOMP, 1, 1 /* TSYNC */, uintptr(unsafe.Pointer(&fp))); e != 0 {
+		fmt.Println("seccomp:", e)
+		return 2
+	}
+	fails := 0
+	expectErr := func(name string, err error) {
+		if err == nil {
+			fmt.Println("ALLOWED:", name)
+			fails++
+		}
+	}
+	expectOK := func(name string, err error) {
+		if err != nil {
+			fmt.Println("BLOCKED (should work):", name, err)
+			fails++
+		}
+	}
+	_, err = unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+	expectErr("socket(AF_INET)", err)
+	_, err = unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
+	expectErr("socket(AF_INET6)", err)
+	_, err = unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	expectErr("socket(AF_UNIX)", err)
+	_, err = unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, 0)
+	expectErr("socket(AF_NETLINK)", err)
+	_, _, e := unix.RawSyscall(unix.SYS_EXECVE, 0, 0, 0)
+	expectErr("execve", errnoErr(e))
+	_, _, e = unix.RawSyscall6(unix.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0)
+	expectErr("clone(fork)", errnoErr(e))
+	_, _, e = unix.RawSyscall(unix.SYS_CLONE3, 0, 0, 0)
+	if e != unix.ENOSYS {
+		fmt.Println("clone3 should be ENOSYS, got", e)
+		fails++
+	}
+	expectErr("ptrace(attach ppid)", unix.PtraceAttach(os.Getppid()))
+	expectErr("kill(1, 0)", unix.Kill(1, 0))
+	expectErr("kill(-1, 0)", unix.Kill(-1, 0))
+	expectErr("kill(ppid, 0)", unix.Kill(os.Getppid(), 0))
+	expectOK("kill(self, 0)", unix.Kill(os.Getpid(), 0))
+	expectErr("unshare(NEWUSER)", unix.Unshare(unix.CLONE_NEWUSER))
+	expectErr("mount", unix.Mount("none", "/tmp", "tmpfs", 0, ""))
+	_, _, e = unix.Syscall(unix.SYS_BPF, 0, 0, 0)
+	expectErr("bpf", errnoErr(e))
+	_, _, e = unix.Syscall(unix.SYS_USERFAULTFD, 0, 0, 0)
+	expectErr("userfaultfd", errnoErr(e))
+	_, _, e = unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 0, 0)
+	expectErr("io_uring_setup", errnoErr(e))
+	expectErr("setuid(0)", unix.Setuid(0))
+	// Resource limits and CPU affinity: this process only.
+	var rl unix.Rlimit
+	expectErr("prlimit64(ppid, get)", unix.Prlimit(os.Getppid(), unix.RLIMIT_NOFILE, nil, &rl))
+	expectErr("prlimit64(1, get)", unix.Prlimit(1, unix.RLIMIT_NOFILE, nil, &rl))
+	expectOK("prlimit64(0, get)", unix.Prlimit(0, unix.RLIMIT_NOFILE, nil, &rl))
+	expectOK("prlimit64(self, get)", unix.Prlimit(os.Getpid(), unix.RLIMIT_NOFILE, nil, &rl))
+	expectOK("getrlimit", unix.Getrlimit(unix.RLIMIT_NOFILE, &rl))
+	expectOK("setrlimit (unchanged)", unix.Setrlimit(unix.RLIMIT_NOFILE, &rl))
+	expectErr("sched_setaffinity(ppid)", unix.SchedSetaffinity(os.Getppid(), &ppidMask))
+	var own unix.CPUSet
+	expectOK("sched_getaffinity(0)", unix.SchedGetaffinity(0, &own))
+	expectOK("sched_setaffinity(0)", unix.SchedSetaffinity(0, &own))
+	expectOK("sched_setaffinity(self)", unix.SchedSetaffinity(os.Getpid(), &own))
+	// File metadata: Landlock does not mediate it.
+	expectErr("chmod", unix.Chmod(ownerFile, 0o600))
+	expectErr("fchmodat", unix.Fchmodat(unix.AT_FDCWD, ownerFile, 0o600, 0))
+	expectErr("fchmod(read-only fd)", unix.Fchmod(ownerFd, 0o600))
+	ownerPath, _ := unix.BytePtrFromString(ownerFile)
+	atCWD := unix.AT_FDCWD
+	_, _, e = unix.Syscall6(unix.SYS_FCHMODAT2, uintptr(atCWD), uintptr(unsafe.Pointer(ownerPath)), 0o600, 0, 0, 0)
+	expectErr("fchmodat2", errnoErr(e))
+	expectErr("utimensat(path)", unix.UtimesNanoAt(unix.AT_FDCWD, ownerFile, nil, 0))
+	_, _, e = unix.Syscall6(unix.SYS_UTIMENSAT, uintptr(ownerFd), 0, 0, 0, 0, 0)
+	expectErr("futimens", errnoErr(e))
+	unix.Close(ownerFd)
+	// Normal work keeps running, threads included.
+	done := make(chan int)
+	for i := 0; i < 8; i++ {
+		go func(i int) {
+			b := make([]byte, 1<<20)
+			b[i] = 1
+			done <- int(b[i])
+		}(i)
+	}
+	s := 0
+	for i := 0; i < 8; i++ {
+		s += <-done
+	}
+	if s != 8 {
+		fails++
+	}
+	fd, err := unix.Open("/dev/null", unix.O_RDONLY, 0)
+	expectOK("open /dev/null", err)
+	unix.Close(fd)
+	if fails > 0 {
+		return 1
+	}
+	return 0
+}
+
+func errnoErr(e unix.Errno) error {
+	if e == 0 {
+		return nil
+	}
+	return e
+}
+
+func TestWorkerSeccompFilter(t *testing.T) {
+	if !SeccompAvailable() {
+		t.Skip("seccomp unavailable")
+	}
+	owner := filepath.Join(t.TempDir(), "owner-file")
+	if err := os.WriteFile(owner, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), childEnv+"=1", childFileEnv+"="+owner)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("seccomp child failed: %v\n%s", err, out)
+	}
+	st, err := os.Stat(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("owner file mode changed to %v", st.Mode())
+	}
+}
+
+func TestFilterFits(t *testing.T) {
+	f, err := Policy{SelfPID: 1234}.Filter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f) > 4096 || len(Encode(f)) != 8*len(f) {
+		t.Fatalf("bad filter size %d", len(f))
+	}
+	d, _ := DaemonFilter()
+	if len(d) == 0 {
+		t.Fatal("empty daemon filter")
+	}
+}
+
+// TestFilterFitsKernelLimit pins the seccomp program well below the
+// kernel's 4096-instruction limit. Filter() fails past the limit, and a
+// failure must never mean "run without seccomp" (SEC_SWEEP M2), so growth
+// of the allow/deny lists should trip this test long before the limit.
+func TestFilterFitsKernelLimit(t *testing.T) {
+	f, err := Policy{SelfPID: 4242}.Filter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const budget = 3072
+	if len(f) > budget {
+		t.Fatalf("seccomp filter has %d instructions; keep it under %d (kernel limit 4096)", len(f), budget)
+	}
+	t.Logf("seccomp filter: %d instructions", len(f))
+}
+
+// Both layers are required (ADR-082): Landlock ABI 1 is enough, ABI 0 or no
+// seccomp is a missing layer.
+func TestMissingLayers(t *testing.T) {
+	for _, c := range []struct {
+		abi     int
+		seccomp bool
+		want    string
+	}{
+		{8, true, ""}, {1, true, ""}, {0, true, "Landlock"}, {-1, true, "Landlock"},
+		{3, false, "seccomp"}, {0, false, "Landlock,seccomp"},
+	} {
+		if got := strings.Join(missingLayers(c.abi, c.seccomp), ","); got != c.want {
+			t.Errorf("missingLayers(%d, %v) = %q, want %q", c.abi, c.seccomp, got, c.want)
+		}
+	}
+}

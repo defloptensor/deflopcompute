@@ -1,0 +1,603 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Request handling for one session. Used by the worker process and,
+in-process, by the client's test backend."""
+
+from __future__ import annotations
+
+import collections
+import os
+import time
+
+import torch
+
+from . import dtypes, natives, rewrites
+from ._pb import capabilities_pb2 as kpb
+from ._pb import compute_pb2 as cpb
+from ._pb import graph_pb2 as gpb
+from ._pb import worker_pb2 as wpb
+from .checkpoint import RNG_CPU_KEY, RNG_CUDA_KEY, Writer
+from .cost import analyze, input_bytes
+from .datasets import open_dataset
+from .errors import FatalError, ReflopError
+from .execute import Executor, graph_hash, oom_message, tensor_from_bytes
+from .graph import Builder
+from .handles import HandleTable, check_new
+from .hostwait import HostWait
+from .meta import infer
+from .ops_generated import OPS
+from .safetensors import MAX_HEADER, RESERVED, SafetensorsError, flat, parse_header, resolved
+from .uploads import DeviceStream, Hasher, streams_to_device
+
+# Tier 2 capability keys and how to detect them on a device.
+CAPABILITY_KEYS = ("linalg", "complex", "fp8", "rnn_fused", "ctc", "cdist_backward", "fused_attention",
+                   "rnn_sequence")
+
+
+def torch_device(d: gpb.Device) -> torch.device:
+    if d.kind == gpb.DEVICE_CUDA:
+        return torch.device("cuda", d.index)
+    return torch.device("cpu")
+
+
+def sandboxed_device(d: gpb.Device) -> torch.device:
+    """The device a worker that reflopd started opens. reflopd shows such a worker only its own card
+    (CUDA_VISIBLE_DEVICES is that card's UUID), which CUDA numbers 0 whatever the card's index on the Owner's
+    machine. d keeps that index: it is the device the Guest names, and requests are checked against it."""
+    if d.kind == gpb.DEVICE_CUDA:
+        return torch.device("cuda", 0)
+    return torch.device("cpu")
+
+
+def detect_capabilities(device: torch.device, allowed: set[str] | None) -> list[str]:
+    # timed_execute and guarded_capture (reflop.guard, the fence and
+    # GuardsPassed, ADR-124) are not Tier 2 groups: always understood.
+    caps = {"linalg", "complex", "ctc", "cdist_backward", "timed_execute", "rnn_sequence", "guarded_capture"}
+    if device.type == "cuda":
+        caps.add("rnn_fused")  # the _thnn_fused_* cells have CUDA kernels only
+        major, minor = torch.cuda.get_device_capability(device)
+        if (major, minor) >= (8, 9):
+            caps.add("fp8")
+        if allowed is None or "fused_attention" in allowed:
+            natives.CUDA_FUSED.update(probe_fused_attention(device))
+            if any(natives.CUDA_FUSED.values()):
+                caps.add("fused_attention")
+    keep = set()
+    for c in caps:
+        if c in CAPABILITY_KEYS and allowed is not None and c not in allowed:
+            continue
+        keep.add(c)
+    return sorted(keep)
+
+
+def probe_fused_attention(device: torch.device) -> dict:
+    """Whether PyTorch's own checks let this GPU run the flash and efficient
+    attention kernels for reflop.sdpa (ADR-071), on tiny worker-made tensors
+    before any Guest input. Flash needs float16 and bfloat16. Efficient is
+    probed per dtype: before sm_80 it has no bfloat16 build (GH#235)."""
+    from torch.backends.cuda import SDPAParams, can_use_efficient_attention, can_use_flash_attention
+
+    def ok(fn, dt):
+        t = torch.zeros(1, 1, 8, 64, device=device, dtype=dt)
+        return bool(fn(SDPAParams(t, t, t, None, 0.0, False, False), False))
+
+    return {"flash": ok(can_use_flash_attention, torch.float16) and ok(can_use_flash_attention, torch.bfloat16),
+            "efficient": frozenset(dt for dt in (torch.float32, torch.float16, torch.bfloat16)
+                                   if ok(can_use_efficient_attention, dt))}
+
+
+_COMPOSITE_KEYS = None
+
+
+def has_kernel(op, device: torch.device) -> bool:
+    """Whether this PyTorch build can run the op on the device (some ops,
+    e.g. _thnn_fused_lstm_cell, exist only as CUDA kernels)."""
+    global _COMPOSITE_KEYS
+    if not hasattr(op.fn, "has_kernel_for_dispatch_key"):
+        return True  # reflop-native
+    K = torch._C.DispatchKey
+    if _COMPOSITE_KEYS is None:
+        _COMPOSITE_KEYS = [K.CompositeExplicitAutograd, K.CompositeImplicitAutograd,
+                           K.CompositeExplicitAutogradNonFunctional]
+    key = K.CUDA if device.type == "cuda" else K.CPU
+    return op.fn.has_kernel_for_dispatch_key(key) or any(op.fn.has_kernel_for_dispatch_key(k) for k in _COMPOSITE_KEYS)
+
+
+def enabled_ops(device: torch.device, caps: list[str], requested: list[int]) -> list[int]:
+    dev = device.type
+    req = set(requested) if requested else None
+    out = []
+    for i, op in OPS.items():
+        if op.fn is None or dev not in op.devices or not has_kernel(op, device):
+            continue
+        if op.capability and op.capability not in caps:
+            continue
+        # On a GPU, reflop.sdpa is worth it only with the fused kernels: its
+        # math path is slower than the decomposition (ADR-070).
+        if dev == "cuda" and op.name in natives.FUSED_OPS and "fused_attention" not in caps:
+            continue
+        if req is not None and i not in req:
+            continue
+        out.append(i)
+    return out
+
+
+def device_info(device: torch.device, gd: gpb.Device) -> kpb.DeviceInfo:
+    di = kpb.DeviceInfo(device=gd)
+    base = [torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64, torch.float16,
+            torch.bfloat16, torch.float32, torch.float64, torch.complex64, torch.complex128]
+    if device.type == "cuda":
+        p = torch.cuda.get_device_properties(device)
+        di.name = p.name
+        di.total_memory_bytes = p.total_memory
+        di.compute_capability_major, di.compute_capability_minor = p.major, p.minor
+        if (p.major, p.minor) >= (8, 9):
+            base += [torch.float8_e4m3fn, torch.float8_e5m2]
+        if p.major < 8:
+            base.remove(torch.bfloat16)
+    else:
+        di.name = "CPU"
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (ValueError, OSError):
+            pages = 0
+        di.total_memory_bytes = pages
+    di.dtypes.extend(dtypes.TORCH_TO_PB[d] for d in base)
+    return di
+
+
+
+def _host_copy(t: torch.Tensor) -> torch.Tensor:
+    """The tensor's bytes as a flat uint8 tensor on the host (one copy for a
+    device tensor, as .cpu() always made)."""
+    return flat(resolved(t).detach().contiguous().cpu()).view(torch.uint8)
+
+
+def _chunk_bytes(flat: torch.Tensor, off: int, n: int) -> bytes:
+    buf = bytearray(n)
+    torch.frombuffer(buf, dtype=torch.uint8).copy_(flat[off:off + n])
+    return bytes(buf)
+
+# Requests a session serves while fenced after a failed reflop.guard
+# (ADR-124): none of them runs the Guest's program or saves or replaces the
+# session's state.
+UNFENCED = frozenset({"clear_guard_fence", "free", "upload_tensor", "register_graph", "ping"})
+
+
+def fenced_error() -> ReflopError:
+    return ReflopError(cpb.ERROR_GUARD_FENCED, "a reflop.guard failed; the session refuses device work until the "
+                       "client acknowledges it")
+
+
+class Session:
+    """All state of one (identity, session)."""
+
+    def __init__(self, init: wpb.WorkerInit, device: torch.device | None = None) -> None:
+        self.init = init
+        self.limits = init.limits
+        self.gdevice = init.device
+        self.device = device if device is not None else torch_device(init.device)
+        allowed = None  # reflopd already filtered Tier 2 capabilities in enabled_op_ids
+        self.caps = detect_capabilities(self.device, allowed)
+        self.enabled = enabled_ops(self.device, self.caps, list(init.enabled_op_ids))
+        self.enabled_set = frozenset(self.enabled)
+        if self.device.type == "cuda":
+            # reflop.lstm/gru (ADR-077) run the fused cell kernels only where
+            # the session has them (reflopd drops them when the Owner turns
+            # rnn_fused off); otherwise their loop writes the cells out, as a
+            # CPU worker always does.
+            names = {OPS[i].name for i in self.enabled}
+            natives.RNN_FUSED = all(n in names for n in natives.RNN_CELL_OPS)
+        self.builder = Builder(self.limits, self.enabled_set, frozenset(self.caps), self.gdevice)
+        self.host_wait = HostWait() if self.device.type == "cuda" else None
+        self.handles = HandleTable(self.limits.max_handles_per_session or (1 << 22))
+        self.datasets: dict = {}
+        self.programs: collections.OrderedDict[bytes, object] = collections.OrderedDict()
+        self.max_programs = self.limits.max_graphs_per_session or 65536
+        self.uploads: dict[int, dict] = {}
+        self.executes = 0
+        self.dev_info = device_info(self.device, self.gdevice)
+        self.executor = Executor(self.device, self.handles, self.datasets, self.limits,
+                                 flops_quota=init.execute_flops_quota,
+                                 device_memory_quota=init.device_memory_quota_bytes,
+                                 cuda_graphs=init.cuda_graphs, host_wait=self.host_wait)
+        self._apply_numerics(init.numerics)
+        torch.manual_seed(init.seed)
+        self.writer = Writer(self)
+        self.graphs = self.executor.graphs  # cudagraphs.GraphCache, or None (ADR-076)
+        if self.graphs is not None:
+            self.graphs.busy = self.writer.busy  # no capture while a checkpoint is copied out
+        self.executor.cut_active = self.writer.busy  # no handle buffer is donated meanwhile (ADR-120)
+        self.fenced = False  # a reflop.guard failed (ADR-124)
+        self.capability_metas = init.capability_metas  # GH#237
+
+    def _apply_numerics(self, n: kpb.Numerics) -> None:
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = n.tf32_matmul
+            torch.backends.cudnn.allow_tf32 = n.tf32_cudnn
+            torch.backends.cudnn.benchmark = n.cudnn_benchmark
+        torch.use_deterministic_algorithms(n.deterministic, warn_only=True)
+
+    def numerics(self) -> kpb.Numerics:
+        return kpb.Numerics(
+            tf32_matmul=bool(torch.backends.cuda.matmul.allow_tf32), tf32_cudnn=bool(torch.backends.cudnn.allow_tf32),
+            deterministic=torch.are_deterministic_algorithms_enabled(),
+            cudnn_benchmark=bool(torch.backends.cudnn.benchmark))
+
+    def ready(self, sandbox: wpb.SandboxReport) -> wpb.WorkerReady:
+        r = wpb.WorkerReady(sandbox=sandbox, enabled_op_ids=self.enabled, capabilities=self.caps,
+                            numerics=self.numerics())
+        r.devices.append(self.dev_info)
+        r.runtime_info.torch_version = str(torch.__version__)
+        r.runtime_info.cuda_version = str(torch.version.cuda or "")
+        return r
+
+    # -------------------------------------------------------------- requests
+
+    def handle(self, env: cpb.Envelope, send) -> None:
+        """Process one client envelope; call send(Envelope) for responses."""
+        rid = env.request_id
+        which = env.WhichOneof("body")
+        try:
+            if self.fenced and which not in UNFENCED:
+                raise fenced_error()
+            if which == "register_graph":
+                send(cpb.Envelope(request_id=rid, end=True, graph_registered=self.register(env.register_graph.graph)))
+            elif which == "execute":
+                send(cpb.Envelope(request_id=rid, end=True, execute_result=self.execute(env.execute, rid, send)))
+            elif which == "upload_tensor":
+                done = self.upload(rid, env.upload_tensor)
+                if done is not None:
+                    send(cpb.Envelope(request_id=rid, end=True, uploaded=done))
+            elif which == "fetch":
+                self.fetch(rid, env.fetch, send)
+            elif which == "free":
+                if self.graphs is not None:
+                    self.graphs.released([self.handles.t.get(h) for h in env.free.handles])
+                for h in env.free.handles:
+                    self.handles.free(h)
+                send(cpb.Envelope(request_id=rid, end=True, freed=cpb.Freed()))
+            elif which == "reseed":
+                torch.manual_seed(env.reseed.seed)
+                send(cpb.Envelope(request_id=rid, end=True, reseeded=cpb.Reseeded()))
+            elif which == "clear_guard_fence":
+                self.fenced = False
+                send(cpb.Envelope(request_id=rid, end=True, guard_fence_cleared=cpb.GuardFenceCleared()))
+            elif which == "ping":
+                send(cpb.Envelope(request_id=rid, end=True, pong=cpb.Pong(nonce=env.ping.nonce)))
+            elif which == "native_baseline":
+                from . import nativebench
+
+                send(cpb.Envelope(request_id=rid, end=True,
+                                  native_baseline_result=nativebench.run(self.device, env.native_baseline)))
+            else:
+                raise ReflopError(cpb.ERROR_PROTOCOL, f"unexpected request {which}")
+        except FatalError:
+            raise
+        except ReflopError as e:
+            if which == "upload_tensor":
+                self._drop_upload(rid)
+            send(cpb.Envelope(request_id=rid, end=True, error=e.to_pb()))
+        except torch.OutOfMemoryError as e:
+            if which == "upload_tensor":
+                self._drop_upload(rid)
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            send(cpb.Envelope(request_id=rid, end=True, error=ReflopError(
+                cpb.ERROR_OUT_OF_MEMORY, f"out of memory: {oom_message(e)}").to_pb()))
+
+    def register(self, g: gpb.Graph) -> cpb.GraphRegistered:
+        h = graph_hash(g)
+        prog = self.programs.get(h)
+        cached = prog is not None
+        if prog is None:
+            # Same hash ⇒ same structural validation result (R7). Per-execute
+            # checks are never cached.
+            prog = self.builder.build(g)
+            infer(prog, self.limits, self.capability_metas)
+            prog.rewrites = rewrites.plan(prog, self.device.type)
+            analyze(prog, input_bytes(prog))
+            total = self.dev_info.total_memory_bytes
+            if total and prog.peak_bytes > total:
+                # OUT_OF_MEMORY, not RESOURCE_LIMIT: the client raises it as
+                # torch.OutOfMemoryError, which batch-size fallbacks catch.
+                raise ReflopError(cpb.ERROR_OUT_OF_MEMORY, f"graph needs ~{prog.peak_bytes} bytes of device memory; "
+                                  f"the device has {total}", cpb.STAGE_V5_SAFETY)
+            q = self.init.device_memory_quota_bytes
+            if q and prog.peak_bytes > q:
+                raise ReflopError(cpb.ERROR_QUOTA, f"graph needs ~{prog.peak_bytes} bytes; this identity's device "
+                                  f"memory quota is {q}", cpb.STAGE_V5_SAFETY)
+            prog.graph_hash = h
+            self.programs[h] = prog
+            while len(self.programs) > self.max_programs:
+                old, _ = self.programs.popitem(last=False)
+                if self.graphs is not None:
+                    self.graphs.forget(old)
+        else:
+            self.programs.move_to_end(h)
+        r = cpb.GraphRegistered(graph_hash=h, peak_memory_bytes=prog.peak_bytes, flops=prog.flops, cached=cached)
+        for dt, shape in prog.output_meta:
+            r.output_meta.append(gpb.TensorMeta(dtype=dtypes.TORCH_TO_PB[dt], shape=list(shape)))
+        return r
+
+    def execute(self, ex: cpb.Execute, rid: int = 0, send=None) -> cpb.ExecuteResult:
+        prog = self.programs.get(ex.graph_hash)
+        if prog is None:
+            raise ReflopError(cpb.ERROR_UNKNOWN_GRAPH, "graph is not registered in this session", cpb.STAGE_E1_BINDINGS)
+        self.executes += 1
+        if prog.last_guard < 0:
+            return self.executor.run(prog, ex)
+        if send is not None:
+            # A frame before the result: the client may go on (ADR-124).
+            self.executor.on_guards = lambda: send(cpb.Envelope(request_id=rid, end=False,
+                                                                guards_passed=cpb.GuardsPassed()))
+        try:
+            return self.executor.run(prog, ex)
+        except ReflopError as e:
+            if e.code == cpb.ERROR_GUARD_FAILED:
+                self.fenced = True
+            raise
+        finally:
+            self.executor.on_guards = None
+
+    def upload(self, rid: int, u: cpb.UploadTensor):
+        st = self.uploads.get(rid)
+        if st is None:
+            check_new(u.handle)
+            if u.handle in self.handles.t:
+                raise ReflopError(cpb.ERROR_HANDLE_EXISTS, "handle already exists", cpb.STAGE_E1_BINDINGS)
+            if u.meta.dtype not in dtypes.PB_TO_TORCH or len(u.meta.shape) > self.limits.max_dims:
+                raise ReflopError(cpb.ERROR_BINDING, "invalid tensor meta", cpb.STAGE_E1_BINDINGS)
+            dt = dtypes.PB_TO_TORCH[u.meta.dtype]
+            try:
+                n = dtypes.nbytes_checked(u.meta.shape, dt, self.limits.max_tensor_numel)
+            except (ValueError, OverflowError) as e:
+                raise ReflopError(cpb.ERROR_RESOURCE_LIMIT, str(e), cpb.STAGE_E1_BINDINGS) from None
+            # A host-buffered stream allocates its whole buffer now, so count
+            # every upload in progress, not just this one (issue #16). "buf" is
+            # that buffer; a DeviceStream upload writes the device memory
+            # chunk by chunk and holds none (ADR-121).
+            streamed = streams_to_device(self.device, dt, n)
+            budget = self.init.host_memory_budget_bytes
+            reserved = sum(len(o["buf"]) for o in self.uploads.values())
+            if budget and not streamed and reserved + n > budget:
+                raise ReflopError(cpb.ERROR_SAFETY_RAIL, "upload would exceed the host memory safety rail "
+                                  f"({n} bytes, {reserved} more in uploads in progress, budget {budget})",
+                                  cpb.STAGE_V5_SAFETY)
+            st = {"handle": u.handle, "dt": dt, "shape": tuple(u.meta.shape), "n": n, "fill": 0}
+            if streamed:
+                st["dev"], st["buf"] = DeviceStream(self.device, dt, st["shape"]), b""
+            else:
+                st["buf"] = bytearray(n)
+            st["sha"] = Hasher(n)
+            self.uploads[rid] = st
+        elif u.handle != st["handle"]:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "upload handle changed mid-stream")
+        data = u.data  # each read of a protobuf bytes field is a new copy
+        if u.offset != st["fill"] or st["fill"] + len(data) > st["n"]:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "upload chunk out of order or past the end")
+        if "dev" in st:
+            st["dev"].write(st["fill"], data)
+        else:
+            st["buf"][st["fill"]:st["fill"] + len(data)] = data
+        st["sha"].update(data)
+        st["fill"] += len(data)
+        if not u.final:
+            return None
+        del self.uploads[rid]
+        digest = st["sha"].digest()
+        if st["fill"] != st["n"]:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "upload ended before all bytes arrived")
+        if u.sha256 and u.sha256 != digest:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "upload checksum mismatch")
+        if "dev" in st:
+            t = st.pop("dev").finish()
+        else:
+            # The buffer becomes the tensor's memory (CPU) or is copied to the
+            # device once: no further host copies (issue #16).
+            t = tensor_from_bytes(st.pop("buf"), st["dt"], st["shape"], self.device, owned=True)
+        self.handles.put_new(st["handle"], t)
+        return cpb.Uploaded(handle=st["handle"])
+
+    def _drop_upload(self, rid: int) -> None:
+        st = self.uploads.pop(rid, None)
+        if st is not None:
+            st["sha"].close()
+
+    def abort_uploads(self, rids) -> None:
+        """Drop unfinished uploads whose client connection has gone
+        (reflopd sends UploadAbort); their buffers count against the host
+        memory budget until then."""
+        for rid in rids:
+            self._drop_upload(rid)
+
+    def fetch(self, rid: int, f: cpb.Fetch, send) -> None:
+        tensors = [self.handles.get(h) for h in f.handles]
+        total = sum(t.numel() * t.element_size() for t in tensors)
+        if total > self.limits.max_fetch_bytes:
+            raise ReflopError(cpb.ERROR_RESOURCE_LIMIT, f"fetch of {total} bytes exceeds the limit")
+        chunk = int(self.limits.upload_chunk_bytes) or (4 << 20)
+        # One host copy of each tensor (.cpu()), cut straight into the frames:
+        # about 2x the fetched size at the peak, where a copy, a bytearray and
+        # a bytes of each tensor plus the frames held about 4x (issue #16).
+        # Not torch.frombuffer(...).copy_(device_tensor): that returned zeros
+        # now and then in the full e2e suite (ADR-035). Every frame is built
+        # before the first is sent, as before.
+        frames = []
+        wait = self.host_wait if any(t.is_cuda for t in tensors) else None
+        if wait is not None:
+            t0 = time.perf_counter()
+            wait.before()
+        for i, t in enumerate(tensors):
+            b = _host_copy(t)
+            if wait is not None and t.is_cuda:
+                wait.after(time.perf_counter() - t0)
+                wait = None
+            n = b.numel()
+            meta = gpb.TensorMeta(dtype=dtypes.TORCH_TO_PB[t.dtype], shape=list(t.shape))
+            for off in range(0, max(n, 1), chunk):
+                c = cpb.FetchChunk(index=i, offset=off, data=_chunk_bytes(b, off, min(chunk, n - off)) if n else b"",
+                                   last_of_tensor=off + chunk >= n)
+                if off == 0:
+                    c.meta.CopyFrom(meta)
+                frames.append(c)
+            del b  # the frames hold the data now
+        if not frames:
+            send(cpb.Envelope(request_id=rid, end=True, fetch_chunk=cpb.FetchChunk()))
+            return
+        for k, c in enumerate(frames):
+            send(cpb.Envelope(request_id=rid, end=k == len(frames) - 1, fetch_chunk=c))
+
+    # -------------------------------------------------------------- reflopd-internal
+
+    def open_dataset(self, msg: wpb.DatasetOpen, fds: list[int]) -> None:
+        old = self.datasets.pop(msg.dataset_id, None)
+        if old is not None:
+            if self.graphs is not None:
+                self.graphs.released(old.tensors.values())
+            old.close()
+        budget = 0
+        if self.device.type == "cuda":
+            free, _total = torch.cuda.mem_get_info(self.device)
+            budget = free // 4
+        self.datasets[msg.dataset_id] = open_dataset(msg, fds, self.device, self.limits.max_tensor_numel, budget)
+
+    def close_dataset(self, dataset_id: bytes) -> None:
+        ds = self.datasets.pop(dataset_id, None)
+        if ds is not None:
+            if self.graphs is not None:
+                self.graphs.released(ds.tensors.values())
+            ds.close()
+
+    def snapshot_write(self, msg: wpb.SnapshotWrite, fds, cut, done, wait_go=None) -> None:
+        """Start a background write, or a stalled one (see checkpoint.Writer)."""
+        if self.fenced:
+            for fd in fds if isinstance(fds, (list, tuple)) else (fds,):
+                os.close(fd)
+            raise fenced_error()
+        self.writer.start(msg, fds, cut, done, wait_go)
+
+    def snapshot_read(self, msg: wpb.SnapshotRead, fd: int) -> None:
+        """Restore tensors from a snapshot or checkpoint file: all or nothing.
+
+        Everything is validated before any device memory is allocated; the
+        handles are added only once every tensor has been read."""
+        try:
+            if self.fenced:
+                raise fenced_error()
+            self._snapshot_read(msg, fd)
+        finally:
+            os.close(fd)
+
+    def _snapshot_read(self, msg: wpb.SnapshotRead, fd: int) -> None:
+        if len(msg.handles) != len(msg.keys):
+            raise ReflopError(cpb.ERROR_PROTOCOL, "handles and keys differ in length")
+        if len(set(msg.handles)) != len(msg.handles):
+            raise ReflopError(cpb.ERROR_PROTOCOL, "the same handle is named twice")
+        if len(set(msg.keys)) != len(msg.keys):
+            raise ReflopError(cpb.ERROR_PROTOCOL, "the same key is named twice")
+        for h in msg.handles:
+            check_new(h)
+            if h in self.handles.t:
+                raise ReflopError(cpb.ERROR_HANDLE_EXISTS, "handle already exists")
+        if len(self.handles) + len(msg.handles) > self.handles.max:
+            raise ReflopError(cpb.ERROR_RESOURCE_LIMIT, f"restoring {len(msg.handles)} tensors would exceed "
+                              f"{self.handles.max} live handles")
+        size = os.fstat(fd).st_size
+        head = os.pread(fd, 8, 0)
+        if len(head) != 8:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "snapshot file too short")
+        n = int.from_bytes(head, "little")
+        if n == 0 or n > MAX_HEADER or 8 + n > size:
+            raise ReflopError(cpb.ERROR_PROTOCOL, "snapshot file: bad header length")
+        buf = head + os.pread(fd, n, 8)
+        try:
+            start, hdr = parse_header(memoryview(buf), size, self.limits.max_tensor_numel)
+        except SafetensorsError as e:
+            raise ReflopError(cpb.ERROR_PROTOCOL, f"snapshot file: {e}") from None
+        for k in msg.keys:
+            if k not in hdr or k.startswith(RESERVED):
+                raise ReflopError(cpb.ERROR_PROTOCOL, f"snapshot has no tensor {k[:64]!r}")
+            if len(hdr[k][1]) > self.limits.max_dims:
+                # The same limit as an upload: every handle can be bound.
+                raise ReflopError(cpb.ERROR_RESOURCE_LIMIT, f"snapshot tensor {k[:64]!r} has {len(hdr[k][1])} "
+                                  f"dims; the limit is {self.limits.max_dims}")
+        rng = {}
+        if msg.restore_rng:
+            want = {RNG_CPU_KEY: torch.get_rng_state().numel()}
+            if self.device.type == "cuda":
+                want[RNG_CUDA_KEY] = torch.cuda.get_rng_state(self.device).numel()
+            for k, numel in want.items():
+                ent = hdr.get(k)
+                if ent is None or ent[0] != torch.uint8 or ent[1] != (numel,):
+                    raise ReflopError(cpb.ERROR_PROTOCOL, "checkpoint RNG state is missing or has the wrong size")
+                rng[k] = ent
+        total = sum(hdr[k][3] - hdr[k][2] for k in msg.keys)
+        if self.device.type == "cuda":
+            from .checkpoint import free_device_bytes
+
+            free = free_device_bytes(self.device)
+            if total > free:
+                raise ReflopError(cpb.ERROR_OUT_OF_MEMORY, f"restoring needs {total >> 20} MiB of GPU memory; "
+                                  f"{free >> 20} MiB are free")
+        staging = bytearray(min(max(total, 1), 64 << 20))
+        stage = torch.frombuffer(staging, dtype=torch.uint8)
+        out: dict[bytes, torch.Tensor] = {}
+        try:
+            for h, k in zip(msg.handles, msg.keys):
+                dt, shape, b, e = hdr[k]
+                t = torch.empty(shape, dtype=dt, device=self.device)
+                if e > b:
+                    dst = t.reshape(-1).view(torch.uint8)
+                    for off in range(0, e - b, len(staging)):
+                        m = min(len(staging), e - b - off)
+                        got = os.preadv(fd, [memoryview(staging)[:m]], start + b + off)
+                        if got != m:
+                            raise ReflopError(cpb.ERROR_PROTOCOL, "snapshot file is truncated")
+                        dst[off:off + m].copy_(stage[:m])
+                out[h] = dtypes.canonical_bool_(t)
+            states = {}
+            for k, (_dt, _shape, b, e) in rng.items():
+                raw = os.pread(fd, e - b, start + b)
+                if len(raw) != e - b:
+                    raise ReflopError(cpb.ERROR_PROTOCOL, "snapshot file is truncated")
+                states[k] = torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone()
+                # set_rng_state rejects a state it cannot use (an mt19937 index
+                # out of range, a Philox offset not a multiple of 4): try it on
+                # a scratch generator first, so the commit below cannot fail.
+                try:
+                    torch.Generator(self.device if k == RNG_CUDA_KEY else "cpu").set_state(states[k])
+                except RuntimeError:
+                    raise ReflopError(cpb.ERROR_PROTOCOL, "checkpoint RNG state is not valid") from None
+        except torch.OutOfMemoryError:
+            out.clear()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            raise ReflopError(cpb.ERROR_OUT_OF_MEMORY, "out of GPU memory while restoring") from None
+        except BaseException:
+            out.clear()
+            raise
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        # Commit: every check above passed, so none of these can fail.
+        old = [self.handles.t.get(h) for h in out]
+        for h, t in out.items():
+            self.handles.t[h] = t
+        if self.graphs is not None:
+            self.graphs.released(old)
+        if RNG_CPU_KEY in states:
+            torch.set_rng_state(states[RNG_CPU_KEY])
+        if RNG_CUDA_KEY in states:
+            torch.cuda.set_rng_state(states[RNG_CUDA_KEY], self.device)
+
+    def stats(self) -> wpb.WorkerStats:
+        s = wpb.WorkerStats(handles=len(self.handles), graphs=len(self.programs), executes=self.executes)
+        if self.device.type == "cuda":
+            s.device_memory_allocated = torch.cuda.memory_allocated(self.device)
+            s.device_memory_reserved = torch.cuda.memory_reserved(self.device)
+        try:
+            with open("/proc/self/statm") as f:
+                s.host_rss_bytes = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        except OSError:
+            pass
+        return s
+

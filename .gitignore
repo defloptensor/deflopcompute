@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+
+#macOS
+.DS_Store
+
+# docs
+AGENTS.md
+CLAUDE.md
+BUGS.md
+PERFORMANCE.md
+ENHANCEMENT.md
+LIVE_TEST.md
+RETEST.md
+IDEA.md
+
+# Go
+/bin/
+/server/reflopd/reflopd
+
+# Local
+.reflop.toml.local
+*.part
+/spikes/out/
+*.github-issues
+.vscode/
+
+# C API build output
+/clib/build/
