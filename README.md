@@ -1,19 +1,78 @@
+<p align="center"><img src="market/public/deflop.svg" width="88" alt="deFLOP GPU logo"></p>
+
 # deFLOP Tensor
 
-A GPU compute marketplace for tensor operations with wallet-approved USDC payments on Solana. [Open the app](https://deflop-market.vercel.app/).
+**Decentralized floating-point operations**
 
-![Remote GPU overview](docs/images/overview-dark.png)
+Run tensor workloads in your browser or pair with another GPU owner. For paid jobs, the provider sets a price per trillion matrix operations. The buyer can review a CPU comparison and a signed receipt before approving a USDC payment on Solana mainnet.
 
-## Start here
+[Compute market](https://deflop-market.vercel.app/#market) · [Job Explorer](https://deflop-market.vercel.app/#jobs) · [Remote jobs](https://deflop-market.vercel.app/#providers) · [Documentation](https://deflop-market.vercel.app/#guide) · [X](https://x.com/defloptensor)
 
-- [Local setup](market/README.md) covers the single-user server and Python workers.
-- [Browser compute](market/hosted/compute.js) runs workloads with WebGL and WebAssembly.
-- [Remote jobs](market/hosted/exchange.mjs) handles wallet sessions, pairing, results and payment verification.
-- [Modal integration](market/hosted/gpu.py) runs cloud workloads using a connected account. Cloud billing is separate from USDC payments.
+## Try a free job
 
-## Build the hosted app
+You can complete this walkthrough without a wallet.
 
-Use Node.js 24 from the repository root.
+1. Open **Compute market** and select Browser GPU or Browser CPU.
+2. Choose **Two-layer ReLU**, a matrix size of 512, 50 iterations and seed 42.
+3. Select **Run job**. In Job Explorer, inspect the elapsed time, reference error and output hash.
+4. Download the signed receipt and float32 tensor. Compare the file’s SHA-256 digest with the hash in the signed payload.
+
+Browser jobs stay in that browser profile. **Local run archive** contains historical summaries. **Public benchmarks** include downloadable example outputs. Sign in separately to see private remote jobs associated with your wallet.
+
+## How remote jobs work
+
+| Stage | Provider | Buyer |
+| --- | --- | --- |
+| Pair | Sign in, set a USDC rate and share a single-use invitation privately. | Sign in with a separate wallet and redeem the invitation. |
+| Quote | Review the requested parameters and decide whether to run the job. | Select the workload, size, iteration count, seed and spending cap. |
+| Execute | Run the fixed operation on a compatible browser GPU or a connected Modal account. | Inspect the server’s CPU comparison and signed receipt. |
+| Settle | Receive USDC if the buyer approves payment. | Review the wallet transaction. Download the full result after payment verification. |
+
+The guest selects a supported operation. The interface provides no shell or arbitrary program upload. Pairing uses invitations, so a buyer needs a provider to accept the request.
+
+**Provider risk.** The hosted flow uses payment after execution. A buyer can decline payment. Modal charges the connected account separately, even if the buyer declines. The [escrow program source](market/escrow) is separate from this hosted flow.
+
+## Workloads and pricing
+
+Remote jobs support square matrices of size 128, 256 or 512 and iteration counts of 1, 10, 50 or 100. Billing counts matrix multiplication work. It excludes activation functions, softmax, data transfers and verification.
+
+| Operation | Matrix products per iteration | Counted FLOPs per iteration |
+| --- | ---: | ---: |
+| Matrix multiplication | 1 | 2n³ |
+| Two-layer ReLU | 2 | 4n³ |
+| Attention with softmax | 2 | 4n³ |
+
+For example, 50 iterations of two-layer ReLU at size 512 count as 26,843,545,600 FLOPs. At 0.10 USDC per trillion operations, the job quote rounds up to **0.002685 USDC**. This example excludes network fees and any token account creation costs.
+
+## What verification covers
+
+The [remote service](market/hosted/exchange.mjs) computes a CPU reference and checks each output element against the following tolerance.
+
+```text
+abs(output - reference) <= 0.0001 + 0.001 × abs(reference)
+```
+
+A passing result receives an Ed25519 signature over the receipt payload. The payload includes the SHA-256 digest of the output. Verify the signature against a trusted signer key and compare the downloaded bytes with that digest. Browser jobs use a browser-held signing key. Hosted remote jobs use a service signing key.
+
+The comparison checks numerical agreement. The receipt cannot independently establish which hardware ran the job, how many iterations ran or how long execution took.
+
+## Run locally
+
+Use Node.js 24, Python 3.12 and uv. From the repository root, run
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python ./client/python torch solders==0.29.0 modal==1.7.0
+cd market
+npm ci
+npm start
+```
+
+Open [localhost on port 8842](http://127.0.0.1:8842/). The local server is for a single trusted machine. Keep it on loopback and keep `market/private/` out of version control. See the [local setup and test guide](market/README.md) for worker configuration and escrow tests.
+
+## Build the hosted application
+
+From the repository root, run
 
 ```sh
 cd market
@@ -23,12 +82,29 @@ node hosted/build.mjs
 node hosted/backend.mjs
 ```
 
-The generated Vercel project is in `market/hosted/deflop-market`. Link it to your own project before deploying. Configure private Vercel Blob storage and a strong random server-side `DEFLOP_SECRET`. Keep credentials outside Git.
+The build writes the static app and API functions to `market/hosted/deflop-market/`. Link this generated directory to your Vercel project. Configure a private Vercel Blob store and set the following server-side environment variables.
 
-## Verification and payments
+| Variable | Purpose |
+| --- | --- |
+| `BLOB_READ_WRITE_TOKEN` | Allows the API to read and persist private jobs and outputs. |
+| `DEFLOP_SECRET` | Random secret of at least 48 characters for service authentication and receipt signing. Keep it stable across deployments. |
 
-Browser jobs are free. In the hosted remote flow, a buyer reviews a result before authorizing a USDC payment. Providers may run a job without receiving payment. Signed receipts authenticate recorded results but do not independently prove the hardware or time used. The escrow source in this repository does not establish a deployed escrow service.
+To check the deployed explorer in Chrome, run the following from `market/`. Replace the URL to test another deployment.
 
-## Attribution
+```sh
+node hosted/check-jobs.mjs https://deflop-market.vercel.app/
+```
 
-Based on [reFLOP 0.8.2](https://github.com/reflopai/reflop/tree/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9). The marketplace additions live under `market/`. See the [upstream documentation](UPSTREAM.md), [Apache 2.0 license](LICENSE) and [notices](NOTICE).
+## Source map
+
+| Component | Implementation |
+| --- | --- |
+| Marketplace UI | [Layout](market/public/index.html) · [Browser client](market/client.js) |
+| Browser execution | [WebGL and WebAssembly](market/hosted/compute.js) · [Local storage](market/hosted/browser.js) |
+| Remote marketplace | [Wallet and pairing UI](market/hosted/remote.js) · [Job API](market/hosted/exchange.mjs) |
+| Cloud compute | [Modal GPU worker](market/hosted/gpu.py) |
+| Local runtime | [Server](market/server.mjs) · [Python worker](market/worker.py) |
+
+## Attribution and license
+
+deFLOP adds the marketplace under [market/](market/) to [reFLOP 0.8.2](https://github.com/reflopai/reflop/tree/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9). See the [upstream README](UPSTREAM.md), [Apache 2.0 license](LICENSE) and [notices](NOTICE).
