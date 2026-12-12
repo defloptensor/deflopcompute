@@ -1,0 +1,36 @@
+{
+  "name": "market",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test_provider.mjs && ../.venv/bin/python test_escrow.py",
+    "build": "esbuild client.js --bundle --minify --outfile=public/app.js",
+    "start": "npm run build && node server.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "dependencies": {
+    "@solana-program/memo": "^0.16.0",
+    "@solana-program/token": "^0.18.0",
+    "@solana/kit": "^8.6.0",
+    "@tensorflow/tfjs-backend-wasm": "^4.22.0",
+    "@tensorflow/tfjs-backend-webgl": "^4.22.0",
+    "@tensorflow/tfjs-core": "^4.22.0",
+    "@vercel/blob": "^2.9.0",
+    "@wallet-standard/app": "^1.1.1",
+    "bs58": "^6.0.0",
+    "esbuild": "^0.28.2",
+    "idb-keyval": "^6.3.0",
+    "playwright": "^1.66.0",
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.2"
+  },
+  "overrides": {
+    "zod": "4.6.6"
+  }
+}

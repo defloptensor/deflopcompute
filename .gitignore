@@ -36,3 +36,16 @@ IDEA.md
 
 # C API build output
 /clib/build/
+
+/market/node_modules/
+/market/private/
+/market/public/app.js
+/market/escrow/target/
+/.venv/
+/market/hosted/deflop-market/
+.env
+.env.*
+.vercel/
+*.pem
+*.seed
+*-keypair.json
