@@ -8,6 +8,12 @@ Run tensor workloads in your browser or pair with another GPU owner. For paid jo
 
 [Compute market](https://deflop-market.vercel.app/#market) · [Job Explorer](https://deflop-market.vercel.app/#jobs) · [Remote jobs](https://deflop-market.vercel.app/#providers) · [Documentation](https://deflop-market.vercel.app/#guide) · [X](https://x.com/defloptensor)
 
+## What this repository builds
+
+The [marketplace](market/) implements browser compute, job pricing, wallet pairing, result checks, signed receipts and Solana payments. The hosted application uses TensorFlow.js in the browser. Its remote job API uses a JavaScript CPU reference. It does not run the upstream Go server.
+
+The separate [local Python worker](market/worker.py) uses [reFLOP 0.8.2](https://pypi.org/project/reflop/0.8.2/) for paired PyTorch devices. The initial import included that project’s full source tree. We now install the published client as a dependency. The original import remains in Git history.
+
 ## Try a free job
 
 You can complete this walkthrough without a wallet.
@@ -62,7 +68,7 @@ Use Node.js 24, Python 3.12 and uv. From the repository root, run
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python ./client/python torch solders==0.29.0 modal==1.7.0
+uv pip install --python .venv/bin/python -r market/requirements.txt
 cd market
 npm ci
 npm start
@@ -107,4 +113,4 @@ node hosted/check-jobs.mjs https://deflop-market.vercel.app/
 
 ## Attribution and license
 
-deFLOP adds the marketplace under [market/](market/) to [reFLOP 0.8.2](https://github.com/reflopai/reflop/tree/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9). See the [upstream README](UPSTREAM.md), [Apache 2.0 license](LICENSE) and [notices](NOTICE).
+The local integration and the eight diagrams in [docs/images](docs/images/) derive from [reFLOP 0.8.2](https://github.com/reflopai/reflop/tree/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9). See the [upstream README](https://github.com/reflopai/reflop/blob/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9/README.md), [Apache 2.0 license](LICENSE) and [notices](NOTICE).

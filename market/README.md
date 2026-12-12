@@ -8,7 +8,7 @@ From the repository root, install uv and Node 24, then run
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python ./client/python torch solders==0.29.0 modal==1.7.0
+uv pip install --python .venv/bin/python -r market/requirements.txt
 cd market
 npm ci
 npm start

@@ -1,0 +1,4 @@
+reflop==0.8.2
+torch>=2.6
+solders==0.29.0
+modal==1.7.0
