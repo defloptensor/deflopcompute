@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><link rel="icon" type="image/svg+xml" href="/deflop.svg#gpu" /><title>
+    deFLOP / Compute market</title
+  ><link rel="stylesheet" href="/style.css" />
+  <header>
+    <a class="brand" href="#market"
+      ><img src="/deflop.svg#gpu" width="40" height="40" alt="" /><span
+        >de<strong>FLOP</strong></span
+      ></a
+    ><span class="runtime">compute</span><code class="version">Solana</code
+    ><button id="search">⌕　Search workspace <kbd>⌘K</kbd></button
+    ><span class="spacer"></span><a href="#guide">Documentation</a
+    ><a class="social-x" href="https://x.com/defloptensor" target="_blank" rel="noopener noreferrer" aria-label="deFLOP on X" title="@defloptensor">
+      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M1 2h6.7l5.5 7.4L19.6 2H22l-7.7 8.9L23 22h-6.7l-6-7.9L3.5 22H1l8.2-9.4ZM4.6 3.7l12.6 16.6h2.2L6.8 3.7Z"/></svg>
+    </a><button id="wallet">Connect wallet</button>
+  </header>
+  <div class="shell">
+    <nav>
+      <b>Workspace</b><a href="#market">Compute market</a
+      ><a href="#jobs">Job explorer <span id="count"></span></a
+      ><a href="#providers">Provider settings</a
+      ><a href="#guide">How it works</a> <b>Compute</b
+      ><a href="#market" data-jump="devices">Select a device</a
+      ><a href="#market" data-jump="form">Run a workload</a
+      ><a href="#market" data-jump="benchmarks">Benchmarks</a
+      ><a href="#jobs" data-jump="detail">Signed receipts</a>
+      <b>Infrastructure</b
+      ><a href="#providers" data-jump="device">Device pricing</a
+      ><a href="#providers" data-jump="pairing">Remote GPU pairing</a
+      ><a href="#guide" data-jump="escrow">Settlement</a>
+    </nav>
+    <main>
+      <div id="alert" hidden></div>
+      <section id="market">
+        <div class="hero">
+          <small><i></i> Decentralized Floating-Point Operations</small>
+          <h1>Buy compute<span>.</span><br />Not computers<span>.</span></h1>
+          <p>A permissionless GPU marketplace where you pay for tensor operations instead of machine hours. Share idle GPU power, verify results and settle in USDC on Solana.</p>
+          <div class="actions">
+            <a href="#providers" data-jump="listing" class="green"
+              >List your GPU →</a
+            >
+            <a href="#market" data-jump="form">Run a job →</a>
+          </div>
+        </div>
+        <figure class="diagram">
+          <a
+            href="/deflop-compute.png"
+            target="_blank"
+            rel="noopener"
+            aria-label="Open the owner and guest diagram at full size"
+            ><img
+              src="/deflop-compute.png"
+              width="1680"
+              height="600"
+              alt="The guest sends tensor operations to the owner’s GPU and receives the results."
+          /></a>
+          <figcaption>
+            <span>01　/　Remote compute</span
+            ><a href="#market" data-jump="validation"
+              >How requests are checked ↓</a
+            >
+          </figcaption>
+        </figure>
+        <div class="cards">
+          <div>
+            <small><em>Local</em>　<span id="localCount"></span></small>
+            <h3 id="localName">This computer</h3>
+            <p>Use a sample workload or upload a matrix.</p>
+            <a href="#market" data-jump="form" class="green" id="localRun"
+              >New job　→</a
+            >
+          </div>
+          <div>
+            <small><em>Cloud</em>　Modal</small>
+            <h3>NVIDIA T4</h3>
+            <p>Start a GPU for one job. Modal bills your account.</p>
+            <a id="cloudStart" href="#providers" data-jump="cloudSetup"
+              >Connect cloud GPU　→</a
+            >
+          </div>
+        </div>
+        <div class="top">
+          <h2>Compute devices <span id="total"></span></h2>
+          <button id="refresh">Refresh devices</button>
+        </div>
+        <div class="panel" id="devices"></div>
+        <h2>New compute job</h2>
+        <form id="form">
+          <label>Device<select id="alias"></select></label>
+          <label
+            >Workload<select id="op">
+              <option value="mm">Matrix multiplication</option>
+              <option value="attention">Attention · softmax</option>
+              <option value="mlp">Two-layer ReLU</option>
+            </select></label
+          >
+          <div class="pair">
+            <label
+              >Matrix size<select id="n">
+                <option>128</option>
+                <option>256</option>
+                <option selected>512</option>
+                <option>1024</option>
+              </select></label
+            ><label
+              >Iterations<select id="steps">
+                <option>1</option>
+                <option selected>10</option>
+                <option>50</option>
+                <option>100</option>
+              </select></label
+            >
+          </div>
+          <label
+            >Random seed<input
+              id="seed"
+              type="number"
+              required
+              value="42"
+              min="0"
+              max="2147483647"
+          /></label>
+          <label
+            >Input matrix <small>Optional · float32 file</small
+            ><input id="upload" type="file" accept=".f32,.bin"
+          /></label>
+          <small id="inputInfo"
+            >Use a generated matrix or upload a square float32 matrix. Input
+            files are saved locally.</small
+          ><button type="button" hidden id="clearFile">Remove file</button>
+          <div id="quote"></div>
+          <label hidden id="limit"
+            >Maximum job price in USDC<input
+              type="number"
+              min="0"
+              step="0.000001"
+              value="0.01"
+              id="cap"
+          /></label>
+          <label id="modeBox" hidden
+            >Settlement<select id="mode">
+              <option value="direct">Pay after execution</option>
+              <option value="escrow">Escrow · refund after 30 min</option>
+            </select></label
+          >
+          <button class="green" id="submit">Run job</button
+          ><small id="hint"></small>
+        </form>
+        <div class="top">
+          <h2>Recent activity</h2>
+          <a href="#jobs">All jobs →</a>
+        </div>
+        <div id="recent" class="panel"></div>
+        <h2 id="benchmarks">How latency affects speed</h2>
+        <p>
+          Compare remote throughput with running the same workload directly on
+          the GPU. These reference charts come from the runtime documentation.
+          Your own job timings appear in <a href="#jobs">Job explorer →</a>.
+        </p>
+        <div id="chartChoices" role="group" aria-label="Benchmark category">
+          <button aria-pressed="true" aria-controls="chart-models">
+            Models</button
+          ><button aria-pressed="false" aria-controls="chart-gpus">GPUs</button
+          ><button aria-pressed="false" aria-controls="chart-llm">
+            Language models</button
+          ><button aria-pressed="false" aria-controls="chart-projection">
+            Projections
+          </button>
+        </div>
+        <div id="charts" aria-live="polite">
+          <div id="chart-models">
+            <figure class="diagram">
+              <a href="/deflop-models.png" target="_blank" rel="noopener"
+                ><img
+                  loading="lazy"
+                  src="/deflop-models.png"
+                  alt="Percent of native speed at 5, 20, 50 and 100 milliseconds. GPT retains 94% of native throughput at 5 ms and 51% at 100 ms. Smaller workloads such as CNNs lose more speed as latency rises."
+              /></a>
+              <figcaption>
+                <span>Model benchmarks</span
+                ><a href="/deflop-models.png" target="_blank" rel="noopener"
+                  >Full size ↗</a
+                >
+              </figcaption>
+            </figure>
+            <p>
+              GPT retains 94% of native throughput at 5 ms and 51% at 100 ms.
+              Smaller workloads such as CNNs lose more speed as latency rises.
+            </p>
+          </div>
+          <div id="chart-gpus" hidden>
+            <figure class="diagram">
+              <a href="/deflop-gpus.png" target="_blank" rel="noopener"
+                ><img
+                  loading="lazy"
+                  src="/deflop-gpus.png"
+                  alt="Percent of native speed at 5, 20, 50 and 100 milliseconds. Across the tested workloads, the T4 retains a median 85% of native throughput at 5 ms and 28% at 100 ms."
+              /></a>
+              <figcaption>
+                <span>GPU benchmarks</span
+                ><a href="/deflop-gpus.png" target="_blank" rel="noopener"
+                  >Full size ↗</a
+                >
+              </figcaption>
+            </figure>
+            <p>
+              Across the tested workloads, the T4 retains a median 85% of native
+              throughput at 5 ms and 28% at 100 ms.
+            </p>
+          </div>
+          <div id="chart-llm" hidden>
+            <figure class="diagram">
+              <a href="/deflop-llm.png" target="_blank" rel="noopener"
+                ><img
+                  loading="lazy"
+                  src="/deflop-llm.png"
+                  alt="Percent of native speed at 5, 20, 50 and 100 milliseconds. Qwen2.5-3B with graph capture and a batch size of two retains 79% of native throughput at 100 ms."
+              /></a>
+              <figcaption>
+                <span>Language model benchmarks</span
+                ><a href="/deflop-llm.png" target="_blank" rel="noopener"
+                  >Full size ↗</a
+                >
+              </figcaption>
+            </figure>
+            <p>
+              Qwen2.5-3B with graph capture and a batch size of two retains 79%
+              of native throughput at 100 ms.
+            </p>
+          </div>
+          <div id="chart-projection" hidden>
+            <figure class="diagram">
+              <a href="/deflop-projection.png" target="_blank" rel="noopener"
+                ><img
+                  loading="lazy"
+                  src="/deflop-projection.png"
+                  alt="Percent of native speed at 5, 20, 50 and 100 milliseconds. This model estimates how larger workloads could spread network overhead across more computation. These figures are projections, not measured results."
+              /></a>
+              <figcaption>
+                <span>Projection · estimated values only</span
+                ><a href="/deflop-projection.png" target="_blank" rel="noopener"
+                  >Full size ↗</a
+                >
+              </figcaption>
+            </figure>
+            <p>
+              This model estimates how larger workloads could spread network
+              overhead across more computation. These figures are projections,
+              not measured results.
+            </p>
+          </div>
+        </div>
+        <h2 id="validation">How requests are checked</h2>
+        <p>
+          On a paired host, the worker accepts only supported tensor operations.
+          The guest’s Python code stays on their machine.
+        </p>
+        <figure class="diagram">
+          <a
+            href="/deflop-validation.png"
+            target="_blank"
+            rel="noopener"
+            aria-label="Open the operator validation diagram at full size"
+            ><img
+              src="/deflop-validation.png"
+              width="1680"
+              height="888"
+              loading="lazy"
+              alt="A filter passes approved tensor operations to a sandboxed GPU worker and rejects shell, file and network requests."
+          /></a>
+          <figcaption>
+            <span>02　/　Operator validation</span
+            ><a href="#market" data-jump="form">Run a job ↑</a>
+          </figcaption>
+        </figure>
+      </section>
+      <section id="jobs" hidden>
+        <small>deFLOP compute <i></i> Guest</small>
+        <h1>Job explorer</h1>
+        <p>
+          Inspect execution times, verify receipts and download completed
+          tensors.
+        </p>
+        <div class="layout">
+          <div class="panel" id="history"></div>
+          <div class="panel" id="detail"></div>
+        </div>
+      </section>
+      <section id="providers" hidden>
+        <small>deFLOP compute <i></i> Owner</small>
+        <h1>Provider settings</h1>
+        <article>
+          <div class="panel pad" id="cloudSetup">
+            <h3>On-demand cloud GPU</h3>
+            <p>
+              Connect your Modal account to run a job on an NVIDIA T4. A
+              temporary worker starts when you approve a run. Modal charges your
+              account separately from USDC payments.
+              <a href="https://modal.com/pricing" target="_blank" rel="noopener"
+                >Pricing ↗</a
+              >
+            </p>
+            <small id="cloudStatus" aria-live="polite"></small>
+            <button id="connectCloud" class="green">Connect Modal</button
+            ><a id="loginCloud" hidden target="_blank" rel="noopener noreferrer"
+              >Continue to Modal ↗</a
+            ><button hidden id="unlink">Disconnect</button>
+            <small
+              >Access is saved on this Mac for up to 24 hours. Disconnect
+              removes the local credential.</small
+            >
+          </div>
+          <div class="panel pad">
+            <h3 id="pairing">Connect a trusted host</h3>
+            <p>
+              Have a GPU invitation? Paste the one-time code below. Only use a
+              host you trust with your data.
+            </p>
+            <label
+              >Private invitation<input
+                id="invite"
+                type="password"
+                autocomplete="off"
+                placeholder="Paste invitation code" /></label
+            ><button id="pair" class="green">Connect host</button
+            ><small id="pairStatus" aria-live="polite"></small>
+          </div>
+          <h2 id="listing">List a device</h2>
+          <p>
+            Set a USDC price per trillion matrix operations on this
+            installation. Sign the listing with the payout wallet. Enter 0 to
+            return to free use. A separate buyer wallet pays for jobs.
+          </p>
+          <label>Device<select id="device"></select></label
+          ><label
+            >USDC per TFLOP<input
+              id="rate"
+              type="number"
+              min="0"
+              step="0.000001"
+              max="10"
+              value="0.01" /></label
+          ><button class="green" id="publish">Sign listing</button>
+          <p id="earnings"></p>
+          <h2>Host protections</h2>
+          <p>
+            These safeguards apply to a configured Linux host running the paired
+            GPU runtime. The host can still see the guest’s data. Only send
+            inputs to a provider you trust.
+          </p>
+          <figure class="diagram">
+            <a href="/deflop-protections.png" target="_blank" rel="noopener"
+              ><img
+                loading="lazy"
+                src="/deflop-protections.png"
+                alt="Eight host safeguards covering code, files, system calls, indexing, memory, storage, GPU access and identity."
+            /></a>
+            <figcaption>
+              <span>Paired hosts · Security controls</span
+              ><a href="/deflop-protections.png" target="_blank" rel="noopener"
+                >Full size ↗</a
+              >
+            </figcaption>
+          </figure>
+        </article>
+      </section>
+      <section id="guide" hidden>
+        <h1>How it works</h1>
+        <article>
+          <h2>From request to result</h2>
+          <p>
+            For a paired GPU, the client groups tensor operations and sends them
+            to the host for validation and execution. This example returns a
+            single loss value. Market jobs return a full tensor for comparison.
+          </p>
+          <figure class="diagram">
+            <a href="/deflop-steps.png" target="_blank" rel="noopener"
+              ><img
+                loading="lazy"
+                src="/deflop-steps.png"
+                alt="Five steps to remote computation. Record the operations, send the graph, validate inputs, run on the GPU, and return the result."
+            /></a>
+            <figcaption>
+              <span>Paired hosts · Execution flow</span
+              ><a href="/deflop-steps.png" target="_blank" rel="noopener"
+                >Full size ↗</a
+              >
+            </figcaption>
+          </figure>
+          <h2>How a job works</h2>
+          <p>
+            The worker generates two seeded float32 matrices. Upload an earlier
+            result to replace the first matrix. Files must contain little-endian
+            float32 values between −100 and 100 in row-major order, with 128,
+            256, 512 or 1024 rows and columns. Remote jobs send both matrices to
+            the selected host. Cloud timing excludes the network transfer and
+            worker startup. Every iteration runs the same operation. The timer
+            includes returning each result to the host and excludes warmup and
+            the CPU reference. The final tensor is compared with the reference
+            and saved as a row-major float32 file.
+          </p>
+          <p>
+            Billing counts 2n³ operations per matrix product, rounded up to a
+            whole micro-USDC per job. Attention and ReLU jobs each use two
+            products. Other operations are excluded. Free devices run without a
+            wallet.
+          </p>
+          <h3>Mainnet settlement</h3>
+          <p>
+            Direct payment transfers USDC after a successful check. Inspect the
+            recipient and amount before signing. The buyer pays SOL network fees
+            and any associated token account rent. No platform fee. A failed
+            check leaves direct jobs unbilled.
+          </p>
+          <p id="escrow"></p>
+          <h3>Receipt trust</h3>
+          <p>
+            The local service signs the measurements. A signature authenticates
+            the record, but cannot independently prove the underlying hardware.
+            The service operator controls the signing key and files.
+          </p>
+          <pre id="key"></pre>
+        </article>
+      </section>
+      <footer>
+        deFLOP　 /　 Local compute market
+        <span class="spacer"></span>PyTorch　·　Solana USDC
+      </footer>
+    </main>
+    <aside>
+      <small>ON THIS PAGE</small>
+      <div id="toc"></div>
+      <div class="network">
+        <small>SETTLEMENT</small>
+        <div id="net">Checking Solana…</div>
+        <a href="#guide" data-jump="escrow">Payment guide →</a>
+      </div>
+      <small>WORKSPACE</small><a href="#market">Compute market →</a
+      ><a href="#jobs">Job explorer →</a
+      ><a href="#providers">Provider settings →</a>
+    </aside>
+  </div>
+  <dialog id="finder">
+    <input
+      id="filter"
+      placeholder="Search workspace…"
+      aria-label="Search workspace"
+    />
+    <div id="matches"></div>
+  </dialog>
+  <dialog id="modal">
+    <h3>Connect a Solana wallet</h3>
+    <div id="options"></div>
+    <button id="close">Cancel</button>
+  </dialog>
+  <script src="/app.js"></script>
+</html>
