@@ -1,0 +1,9 @@
+[package]
+name="reflop_escrow"
+version="0.1.0"
+edition="2021"
+[lib]
+crate-type=["cdylib","lib"]
+[dependencies]
+anchor-lang="=0.31.1"
+anchor-spl={version="=0.31.1",default-features=false,features=["token","token_2022"]}
