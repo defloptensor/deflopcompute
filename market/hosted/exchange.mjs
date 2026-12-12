@@ -1,0 +1,391 @@
+import { get, put, list } from "@vercel/blob";
+import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
+import nacl from "tweetnacl";
+import bs58 from "bs58";
+import { prepare, rpc, hash } from "../chain.mjs";
+const site = "https://deflop-market.vercel.app";
+const hex = () => randomBytes(24).toString("hex");
+class Invalid extends Error {}
+function check(x, msg = "Invalid request") {
+  if (!x) throw new Invalid(msg);
+}
+const secret = () => {
+  const s = process.env.DEFLOP_SECRET;
+  check(s?.length >= 48, "Service configuration missing");
+  return s;
+};
+const sign = (x) => createHmac("sha256", secret()).update(x).digest("hex");
+const token = (data) => {
+  const body = Buffer.from(JSON.stringify(data)).toString("base64url");
+  return body + "." + sign(body);
+};
+function parse(t, type) {
+  check(typeof t === "string" && t.length < 1500, "Sign in with your wallet.");
+  const [body, sig] = t.split(".");
+  check(
+    /^[a-f0-9]{64}$/.test(sig) &&
+      timingSafeEqual(Buffer.from(sig), Buffer.from(sign(body))),
+    "Invalid session",
+  );
+  const o = JSON.parse(Buffer.from(body, "base64url"));
+  check(
+    o.type === type && o.exp > Date.now(),
+    "Session expired. Sign in again.",
+  );
+  return o;
+}
+const message = (c) =>
+  [
+    site,
+    "Sign in to deFLOP remote compute. No payment or transfer.",
+    c.wallet,
+    c.nonce,
+    new Date(c.exp).toISOString(),
+  ].join("\n");
+const opts = {
+  access: "private",
+  addRandomSuffix: false,
+  contentType: "application/json",
+};
+async function read(path) {
+  const r = await get(path, { access: "private", useCache: false });
+  check(
+    r?.statusCode === 200,
+    "Record unavailable. Check the invitation or refresh.",
+  );
+  return [await new Response(r.stream).json(), r.blob.etag];
+}
+async function save(path, value, etag, ttlDays) {
+  try {
+    await put(path, JSON.stringify(value), {
+      ...opts,
+      ...(etag ? { ifMatch: etag, allowOverwrite: true } : {}),
+      ...(ttlDays ? { ttlDays } : {}),
+    });
+  } catch (e) {
+    if (/precondition|already exists/i.test(e.message))
+      throw new Invalid("Record changed. Refresh before retrying.");
+    throw e;
+  }
+}
+const root = (w) => "v1/" + sign(w) + "/";
+const index = (w, id) => root(w) + id + ".json";
+const slot = (id) => "v1/pair/" + id + ".json";
+const digest = (b) => hash(b).toString("hex");
+const pub = (j) => {
+  const { inviteHash, intent, ...rest } = j;
+  return rest;
+};
+function reference(j) {
+  const n = j.n,
+    len = n * n;
+  let state = j.seed + 1;
+  const make = () =>
+    Float32Array.from({ length: len }, () => {
+      state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+      return (state / 2147483648 - 1) * Math.sqrt(3 / n);
+    });
+  function mul(a, b) {
+    const c = new Float32Array(len);
+    for (let i = 0; i < n; i++)
+      for (let k = 0; k < n; k++) {
+        const v = a[i * n + k];
+        for (let l = 0; l < n; l++) c[i * n + l] += v * b[k * n + l];
+      }
+    return c;
+  }
+  const x = make(),
+    w = make(),
+    y = mul(x, w);
+  if (j.op === "mm") return y;
+  if (j.op === "mlp")
+    return mul(
+      y.map((v) => Math.max(0, v)),
+      w,
+    );
+  for (let i = 0; i < len; i += n) {
+    const row = y.subarray(i, i + n),
+      m = Math.max(...row);
+    let sum = 0;
+    for (let l = 0; l < n; l++) {
+      row[l] = Math.exp(row[l] - m);
+      sum += row[l];
+    }
+    for (let l = 0; l < n; l++) row[l] /= sum;
+  }
+  return mul(y, x);
+}
+async function api(p, auth) {
+  const a = p.action;
+  if (a === "challenge") {
+    check(
+      /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(p.wallet) &&
+        bs58.decode(p.wallet).length === 32,
+    );
+    const c = {
+      type: a,
+      wallet: p.wallet,
+      nonce: hex(),
+      exp: Date.now() + 120000,
+    };
+    return { challenge: token(c), message: message(c) };
+  }
+  if (a === "login") {
+    const c = parse(p.challenge, "challenge");
+    check(
+      typeof p.signature === "string" &&
+        p.signature.length < 100 &&
+        nacl.sign.detached.verify(
+          Buffer.from(message(c)),
+          bs58.decode(p.signature),
+          bs58.decode(c.wallet),
+        ),
+      "Invalid wallet signature",
+    );
+    await save("v1/login/" + c.nonce + ".json", 1, null, 1);
+    return {
+      session: token({
+        type: "session",
+        wallet: c.wallet,
+        exp: Date.now() + 3600000,
+      }),
+    };
+  }
+  const w = parse(auth, "session").wallet;
+  if (a === "list") {
+    const rows = await list({ prefix: root(w), limit: 30 });
+    return {
+      wallet: w,
+      ids: rows.blobs.map((b) => b.pathname.split("/").pop().split(".")[0]),
+    };
+  }
+  if (a === "offer") {
+    check(
+      Number.isSafeInteger(p.rate) && p.rate >= 1 && p.rate <= 10000000,
+      "Choose a rate between 0.000001 and 10 USDC.",
+    );
+    const id = (9999999999999 - Date.now()).toString() + hex(),
+      pin = hex();
+    const j = {
+      id,
+      provider: w,
+      rate: p.rate,
+      inviteHash: sign(pin),
+      status: "Open",
+      expires: Date.now() + 3600000,
+    };
+    await save(slot(id), j);
+    await save(index(w, id), 1);
+    return { ...pub(j), code: id + "." + pin };
+  }
+  check(typeof p.id === "string" && /^[0-9]{13}[a-f0-9]{48}$/.test(p.id));
+  const path = slot(p.id);
+  const [j, etag] = await read(path);
+  const host = j.provider === w,
+    buyer = j.buyer === w;
+  const commit = async () => {
+    await save(path, j, etag);
+    return pub(j);
+  };
+  if (a === "pair") {
+    check(
+      !host &&
+        j.status === "Open" &&
+        Date.now() < j.expires &&
+        typeof p.pin === "string" &&
+        sign(p.pin) === j.inviteHash,
+      "Invalid, expired or used invite. Choose a separate buyer wallet.",
+    );
+    j.buyer = w;
+    j.status = "Paired";
+    await save(index(w, j.id), 1);
+    return commit();
+  }
+  check(host || buyer, "Access denied");
+  if (a === "status") {
+    if (j.pending) {
+      const s = (
+        await rpc("getSignatureStatuses", [j.pending.sig], {
+          searchTransactionHistory: true,
+        })
+      ).value[0];
+      if (s?.err) {
+        j.status = "Review";
+        delete j.pending;
+        return commit();
+      }
+      if (s?.confirmationStatus === "finalized") {
+        j.status = "Paid";
+        j.tx = { pay: j.pending.sig };
+        delete j.pending;
+        return commit();
+      }
+      if (
+        !s &&
+        (await rpc("getBlockHeight", { commitment: "finalized" })) >
+          j.pending.height + 32
+      ) {
+        const tx = await rpc("getTransaction", j.pending.sig, {
+          commitment: "finalized",
+          maxSupportedTransactionVersion: 0,
+        });
+        if (tx && !tx.meta?.err) {
+          j.status = "Paid";
+          j.tx = { pay: j.pending.sig };
+        } else {
+          j.status = "Review";
+          j.previous = j.pending.sig;
+        }
+        delete j.pending;
+        return commit();
+      }
+    }
+    return pub(j);
+  }
+  if (a === "cancel") {
+    check(["Open", "Paired", "Requested"].includes(j.status));
+    j.status = "Cancelled";
+    return commit();
+  }
+  if (a === "request") {
+    check(
+      buyer && j.status === "Paired" && Date.now() < j.expires,
+      "Pair expired or unavailable.",
+    );
+    check(
+      [128, 256, 512].includes(p.n) &&
+        [1, 10, 50, 100].includes(p.steps) &&
+        ["mm", "attention", "mlp"].includes(p.op) &&
+        Number.isInteger(p.seed) &&
+        p.seed >= 0 &&
+        p.seed < 2147483648,
+    );
+    const flops = 2 * p.n ** 3 * p.steps * (p.op === "mm" ? 1 : 2);
+    const amount = Math.ceil((flops * j.rate) / 1e12);
+    check(
+      Number.isSafeInteger(p.cap) && amount <= p.cap && p.amount === amount,
+      "Check your price and USDC limit.",
+    );
+    Object.assign(j, {
+      n: p.n,
+      op: p.op,
+      steps: p.steps,
+      seed: p.seed,
+      flops,
+      amount,
+      status: "Requested",
+    });
+    return commit();
+  }
+  if (a === "complete") {
+    check(
+      host && j.status === "Requested" && Date.now() < j.expires,
+      "Job unavailable or expired.",
+    );
+    check(
+      typeof p.output === "string" &&
+        p.output.length === Math.ceil((j.n * j.n * 4) / 3) * 4,
+    );
+    const b = Buffer.from(p.output, "base64"),
+      ref = reference(j);
+    check(b.length === ref.byteLength);
+    let maxError = 0;
+    for (let i = 0; i < ref.length; i++) {
+      const delta = Math.abs(ref[i] - b.readFloatLE(i * 4));
+      check(
+        delta <= 0.0001 + 0.001 * Math.abs(ref[i]),
+        "Output failed CPU verification.",
+      );
+      maxError = Math.max(maxError, delta);
+    }
+    check(Number.isSafeInteger(p.us) && p.us >= 0);
+    const sha256 = digest(b);
+    j.result = { sha256, us: p.us, maxError };
+    j.status = "Review";
+    const kp = nacl.sign.keyPair.fromSeed(hash("receipt/" + secret()));
+    const payload = JSON.stringify(pub(j));
+    j.receipt = {
+      payload,
+      signer: bs58.encode(kp.publicKey),
+      signature: bs58.encode(
+        nacl.sign.detached(Buffer.from(payload), kp.secretKey),
+      ),
+    };
+    await save("v1/results/" + j.id + "/" + sha256 + ".json", p.output);
+    return commit();
+  }
+  if (a === "download") {
+    check(buyer && j.status === "Paid", "Payment required.");
+    return {
+      output: (
+        await read("v1/results/" + j.id + "/" + j.result.sha256 + ".json")
+      )[0],
+    };
+  }
+  check(buyer && j.status === "Review", "Payment unavailable.");
+  if (a === "prepare") {
+    if (
+      !j.intent ||
+      (await rpc("getBlockHeight", { commitment: "confirmed" })) >
+        j.intent.height - 10
+    ) {
+      j.intent = await prepare(j, "pay");
+      await commit();
+    }
+    return j.intent;
+  }
+  if (a === "submit") {
+    const b = Buffer.from(p.wire, "base64"),
+      intent = j.intent;
+    check(
+      intent &&
+        b[0] === 1 &&
+        b
+          .subarray(65)
+          .equals(Buffer.from(intent.wire, "base64").subarray(65)) &&
+        nacl.sign.detached.verify(
+          b.subarray(65),
+          b.subarray(1, 65),
+          bs58.decode(w),
+        ),
+      "Payment does not match the approved job.",
+    );
+    j.pending = { sig: bs58.encode(b.subarray(1, 65)), height: intent.height };
+    j.status = "Pending";
+    delete j.intent;
+    await commit();
+    await rpc("sendTransaction", p.wire, {
+      encoding: "base64",
+      preflightCommitment: "confirmed",
+      maxRetries: 5,
+    }).catch(() => {});
+    return pub(j);
+  }
+  throw new Invalid("Unknown action");
+}
+export default async function handler(req, res) {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    check(
+      req.method === "POST" &&
+        req.headers["content-type"] === "application/json",
+    );
+    res.json(await api(req.body, req.headers.authorization?.slice(7)));
+  } catch (e) {
+    if (!(e instanceof Invalid))
+      console.error(
+        e.name,
+        String(e.message)
+          .replace(/https?:\/\/\S+/g, "[url]")
+          .slice(0, 110),
+      );
+    res
+      .status(400)
+      .json({
+        error:
+          e instanceof Invalid || e.message.startsWith("Simulation failed")
+            ? e.message
+            : "Request failed. Refresh the job before retrying.",
+      });
+  }
+}

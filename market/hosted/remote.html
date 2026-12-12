@@ -1,0 +1,135 @@
+<h1>Remote compute</h1>
+<p>
+  Pair two wallets for a paid job or run a private workload on a Modal T4.
+  Browser jobs in Market are still free.
+</p>
+<div class="panel pad">
+  <div id="loginInfo">Sign in to manage jobs across devices.</div>
+  <button class="green" id="login">Sign in with Solana</button
+  ><small>One-hour session. Signing in does not transfer funds.</small>
+</div>
+<div id="remoteInfo" role="status"></div>
+<h2 id="listing">Share a GPU</h2>
+<p>
+  Set a price and share a single-use invitation with a buyer. You review each
+  request and choose whether to run it on your browser GPU or Modal. Buyers can
+  decline to pay after execution.
+</p>
+<div class="panel pad">
+  <label
+    >USDC per trillion matrix operations<input
+      type="number"
+      id="rrate"
+      min="0.000001"
+      step="0.000001"
+      max="10"
+      value="0.10"
+  /></label>
+  <button id="offer">Create invitation</button>
+  <label id="codeLabel" hidden
+    >Share privately · valid for one hour<input readonly id="rcode"
+  /></label>
+</div>
+<h2 id="pairing">Pair with a provider</h2>
+<div class="panel pad">
+  <label
+    >deFLOP invitation<input
+      id="pin"
+      type="password"
+      autocomplete="off"
+      placeholder="Paste the provider’s invitation"
+  /></label>
+  <button id="redeem">Pair wallets</button>
+</div>
+<h2 id="remoteJobs">Remote jobs</h2>
+<div class="panel pad">
+  <label>Wallet history<select id="orders"></select></label>
+  <button id="sync">Refresh jobs</button>
+  <div id="orderInfo"></div>
+</div>
+<h2 id="task">Workload</h2>
+<p>
+  Choose a seeded tensor job. Use the same settings for a paired request or your
+  own Modal run. Local uploads stay in Market.
+</p>
+<div class="panel pad">
+  <label
+    >Operation<select id="rop">
+      <option value="mm">Matrix multiplication</option>
+      <option value="mlp">Two-layer ReLU</option>
+      <option value="attention">Attention</option>
+    </select></label
+  >
+  <div class="pair">
+    <label
+      >Matrix size<select id="rn">
+        <option>128</option>
+        <option>256</option>
+        <option selected>512</option>
+      </select></label
+    ><label
+      >Iterations<select id="rsteps">
+        <option>1</option>
+        <option selected>10</option>
+        <option>50</option>
+        <option>100</option>
+      </select></label
+    >
+  </div>
+  <label
+    >Seed<input type="number" value="42" id="rseed" min="0" max="2147483647"
+  /></label>
+  <div id="buyPanel" hidden>
+    <label
+      >USDC limit<input
+        type="number"
+        value="0.01"
+        id="rcap"
+        min="0"
+        step="0.000001"
+    /></label>
+    <p id="rquote"></p>
+    <button class="green" id="request">Send to provider</button>
+    <small
+      >Review the verified result hash before payment. Mainnet fees and account
+      rent are paid in SOL.</small
+    >
+  </div>
+</div>
+<h2 id="cloudSetup">Modal cloud GPU</h2>
+<div class="panel pad">
+  <p>
+    Use a short-lived
+    <a
+      href="https://modal.com/settings/tokens"
+      target="_blank"
+      rel="noopener noreferrer"
+      >Modal access token ↗</a
+    >
+    for one T4 sandbox. Credentials pass through the production function over
+    HTTPS for this request and are not saved. Modal bills your account
+    independently of USDC.
+    <a
+      href="https://modal.com/pricing"
+      target="_blank"
+      rel="noopener noreferrer"
+      >Pricing ↗</a
+    >
+  </p>
+  <label
+    >Modal token ID<input id="mtid" autocomplete="off" placeholder="ak-…"
+  /></label>
+  <label
+    >Modal token secret<input
+      type="password"
+      id="mtsecret"
+      autocomplete="off"
+      placeholder="as-…"
+  /></label>
+  <button id="cloudJob" class="green">Run my workload on Modal</button>
+  <button hidden id="cloudHost">Run selected buyer job on Modal</button>
+  <small id="modalState"
+    >A sandbox is requested only after confirmation. First startup can take
+    several minutes.</small
+  >
+</div>
