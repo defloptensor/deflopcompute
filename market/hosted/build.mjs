@@ -63,6 +63,19 @@ html = html
     "Run a job →</a>",
     'Run a job →</a><a href="#providers" data-jump="utility">Stake deFLOP</a>',
   )
+  .replace(
+    '<a href="#providers">Provider settings',
+    '<a href="#network">Compute Network</a><a href="#providers">Provider settings',
+  )
+  .replace(
+    'href="#providers" data-jump="listing" class="green"',
+    'href="#network" class="green"',
+  )
+  .replace("List your GPU →", "Open Compute Network →")
+  .replace(
+    "A permissionless GPU marketplace where you pay for tensor operations instead of machine hours. Share idle GPU power, verify results and settle in USDC on Solana.",
+    "Classify images or run tensor jobs on a shared GPU. Offer your browser GPU and earn USDC on Solana when a buyer pays.",
+  )
   .replace("Local compute market", "Compute marketplace")
   .replace("Provider settings", "Remote jobs")
   .replace("List your GPU →", "Share your GPU →")
@@ -85,7 +98,7 @@ html = splice(
   html,
   "Remote jobs send both",
   "<h3>Mainnet settlement",
-  "Market jobs run in your browser. Remote jobs use seeded inputs and require a separate wallet for the buyer and provider. Invitations and execution expire after one hour. The provider must accept each job. Use Refresh jobs to see updates.</p>",
+  "The Compute Network matches a photo with one browser provider. A 224 × 224 JPEG goes to the service and provider. Use only non-sensitive images. The service checks MobileNet predictions against a CPU run. Model predictions can be wrong. The check does not prove which device ran the job.</p><p>Market jobs run in your browser. Private tensor jobs use seeded inputs and require a separate wallet for the buyer and provider. Invitations and execution expire after one hour. The provider must accept each job. Use Refresh jobs to see updates.</p>",
 );
 html = splice(
   html,
@@ -106,6 +119,15 @@ html = html.replace(
   '<script src="/app.js"',
   '<script type="module" src="/app.js"',
 );
+js = js
+  .replace(
+    'const id = ["jobs"',
+    'const id = location.hash === "#network" ? "providers" : ["jobs"',
+  )
+  .replace(
+    "  scrollTo(0, 0);",
+    'if(location.hash === "#network") $("network").scrollIntoView(); else scrollTo(0,0);',
+  );
 js = splice(
   js,
   "async function api(",
@@ -240,6 +262,17 @@ await build({
   outdir,
   entryNames: "app",
   chunkNames: "[name]",
+  minify: true,
+  define: { "process.env.NODE_ENV": '"production"' },
+});
+
+copy("hosted/mobilenet.bin", "mobilenet.bin");
+copy("hosted/model-notices.txt", "model-notices.txt");
+await build({
+  entryPoints: ["hosted/inference.js"],
+  bundle: true,
+  format: "esm",
+  outfile: outdir + "inference.js",
   minify: true,
   define: { "process.env.NODE_ENV": '"production"' },
 });

@@ -14,6 +14,19 @@ The [marketplace](market/) implements browser compute, job pricing, wallet pairi
 
 The separate [local Python worker](market/worker.py) uses [reFLOP 0.8.2](https://pypi.org/project/reflop/0.8.2/) for paired PyTorch devices. The initial import included that project’s full source tree. We now install the published client as a dependency. The original import remains in Git history.
 
+## Compute Network
+
+[Open the public GPU marketplace](https://deflop.live/#network). The first supported AI workload is MobileNet v1 image classification. Browser providers choose a price per image. Buyers see the lowest available quote first and can choose another provider before submitting. The marketplace requires a separate buyer and provider.
+
+1. Connect a Solana wallet and sign in. Providers open **Offer your GPU** to test WebGL and publish one 30-minute slot. Wallet, price and stake tier are public.
+2. Buyers choose a non-sensitive picture and confirm the provider and price. The browser sends a 224 × 224 center crop. Both the service and provider can see the JPEG. The service requests one-day storage for the input. Providers can save copies.
+3. Providers keep the tab open, refresh remote jobs, run the classification within 15 minutes and sign their predictions. The service re-runs the model on CPU and checks all five labels and scores. This checks model agreement only. It cannot establish real-world accuracy or hardware identity.
+4. Buyers review the signed receipt and pay with USDC or swap deFLOP to USDC through Jupiter. The provider gets the net payment directly. After finalization, refresh the job to unlock the predictions. A buyer can decline to pay and no earnings are guaranteed.
+
+A 0.01 USDC payment sends 0.0095 to the provider and 0.00025 each to the treasury and buyback reserve. Network and token account costs are separate. The public totals count finalized classification payments recorded by the service. No external orders or paid jobs are seeded.
+
+From `market/`, run `node hosted/check-network.mjs` to test the production handler with synthetic inputs, ephemeral signing keys, in-memory storage and simulated Solana responses. Model attribution is in [model notices](market/hosted/model-notices.txt).
+
 ## Try a free job
 
 You can complete this walkthrough without a wallet.
@@ -25,7 +38,7 @@ You can complete this walkthrough without a wallet.
 
 Browser jobs stay in that browser profile. **Local run archive** contains historical summaries. **Public benchmarks** include downloadable example outputs. Sign in separately to see private remote jobs associated with your wallet.
 
-## How remote jobs work
+## How private tensor jobs work
 
 | Stage | Provider | Buyer |
 | --- | --- | --- |

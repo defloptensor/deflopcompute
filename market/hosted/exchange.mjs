@@ -1,3 +1,14 @@
+import {
+  aiIndex,
+  aiRoot,
+  offers,
+  offerPath,
+  takeDown,
+  accountPaid,
+  totals,
+  parseImage,
+  classifyResult,
+} from "./network.mjs";
 import { readUtility, plan } from "./utility.mjs";
 import { treasury, split } from "./constants.mjs";
 import { get, put, list } from "@vercel/blob";
@@ -75,9 +86,20 @@ const index = (w, id) => root(w) + id + ".json";
 const slot = (id) => "v1/pair/" + id + ".json";
 const digest = (b) => hash(b).toString("hex");
 const pub = (j) => {
-  const { inviteHash, intent, ...rest } = j;
+  const { inviteHash, intent, imagePath, labels, ...rest } = j;
   return rest;
 };
+function receipt(j) {
+  const kp = nacl.sign.keyPair.fromSeed(hash("receipt/" + secret()));
+  const payload = JSON.stringify(pub(j));
+  return {
+    payload,
+    signer: bs58.encode(kp.publicKey),
+    signature: bs58.encode(
+      nacl.sign.detached(Buffer.from(payload), kp.secretKey),
+    ),
+  };
+}
 function reference(j) {
   const n = j.n,
     len = n * n;
@@ -119,6 +141,10 @@ function reference(j) {
 }
 async function api(p, auth) {
   const a = p.action;
+  if (a === "network") {
+    const [available, stats] = await Promise.all([offers(), totals()]);
+    return { offers: available, stats };
+  }
   if (a === "reserve") {
     const { live, reserve, ready } = await readUtility(treasury);
     return { live, reserve, ready };
@@ -205,6 +231,49 @@ async function api(p, auth) {
     });
     return { sig };
   }
+  if (a === "aiList") {
+    const [rows, earnings] = await Promise.all([
+      list({ prefix: aiRoot(sign(w)), limit: 30 }),
+      totals(sign(w)),
+    ]);
+    return {
+      wallet: w,
+      ids: rows.blobs.map((b) => b.pathname.split("/").pop().split(".")[0]),
+      earnings,
+    };
+  }
+  if (a === "aiOffer") {
+    check(
+      Number.isSafeInteger(p.amount) &&
+        p.amount >= 1000 &&
+        p.amount <= 10000000,
+      "Set a per-image price between 0.001 and 10 USDC.",
+    );
+    const [u, current] = await Promise.all([readUtility(w), offers()]);
+    check(u.ready, "Fee accounts unavailable");
+    check(
+      !current.some((x) => x.provider === w),
+      "Cancel your existing listing before opening another.",
+    );
+    const now = Date.now();
+    const id = (9999999999999 - now).toString() + hex();
+    const j = {
+      id,
+      kind: "classification",
+      op: "mobilenet",
+      protocol: 1,
+      tier: u.tier,
+      provider: w,
+      amount: p.amount,
+      shares: split(p.amount),
+      status: "Open",
+      expires: now + 1800000,
+    };
+    await save(slot(id), j);
+    await save(aiIndex(sign(w), id), 1);
+    await save(offerPath(j), 1, null, 1);
+    return pub(j);
+  }
   if (a === "list") {
     const rows = await list({ prefix: root(w), limit: 30 });
     return {
@@ -240,13 +309,35 @@ async function api(p, auth) {
   const [j, etag] = await read(path);
   const host = j.provider === w,
     buyer = j.buyer === w;
+  const ai = j.kind === "classification";
   const commit = async () => {
+    check(etag, "Missing job version. Refresh before retrying.");
+    if (ai && j.status === "Paid") await accountPaid(j, sign(j.provider));
     await save(path, j, etag);
     return pub(j);
   };
+  if (a === "aiRequest") {
+    check(
+      ai && !host && j.status === "Open" && j.expires > Date.now(),
+      "Choose another provider. This slot is unavailable.",
+    );
+    check(p.amount === j.amount, "Price changed. Refresh the provider list.");
+    j.inputHash = digest(parseImage(p.image, check));
+    j.imagePath = "v1/ai/images/" + hex() + ".json";
+    await save(j.imagePath, p.image, null, 1);
+    Object.assign(j, {
+      buyer: w,
+      status: "Requested",
+      expires: Date.now() + 900000,
+    });
+    const out = await commit();
+    await Promise.all([save(aiIndex(sign(w), j.id), 1), takeDown(j)]);
+    return out;
+  }
   if (a === "pair") {
     check(
-      !host &&
+      !ai &&
+        !host &&
         j.status === "Open" &&
         Date.now() < j.expires &&
         typeof p.pin === "string" &&
@@ -259,7 +350,23 @@ async function api(p, auth) {
     return commit();
   }
   check(host || buyer, "Access denied");
+  if (a === "aiComplete") {
+    check(
+      ai && host && j.status === "Requested" && Date.now() < j.expires,
+      "Job unavailable or expired.",
+    );
+    const [image] = await read(j.imagePath);
+    await classifyResult(j, p, image, check, digest);
+    j.status = "Review";
+    delete j.imagePath;
+    j.receipt = receipt(j);
+    return commit();
+  }
   if (a === "status") {
+    if (ai && host && j.status === "Requested" && Date.now() < j.expires) {
+      const [image] = await read(j.imagePath);
+      return { ...pub(j), image };
+    }
     if (j.pending) {
       const s = (
         await rpc("getSignatureStatuses", [j.pending.sig], {
@@ -286,7 +393,7 @@ async function api(p, auth) {
           commitment: "finalized",
           maxSupportedTransactionVersion: 0,
         });
-        if (tx && !tx.meta?.err) {
+        if (tx?.meta && tx.meta.err === null) {
           j.status = "Paid";
           j.tx = { pay: j.pending.sig };
         } else {
@@ -302,7 +409,9 @@ async function api(p, auth) {
   if (a === "cancel") {
     check(["Open", "Paired", "Requested"].includes(j.status));
     j.status = "Cancelled";
-    return commit();
+    const out = await commit();
+    if (ai) await takeDown(j);
+    return out;
   }
   if (a === "request") {
     check(
@@ -337,7 +446,7 @@ async function api(p, auth) {
   }
   if (a === "complete") {
     check(
-      host && j.status === "Requested" && Date.now() < j.expires,
+      !ai && host && j.status === "Requested" && Date.now() < j.expires,
       "Job unavailable or expired.",
     );
     check(
@@ -360,20 +469,13 @@ async function api(p, auth) {
     const sha256 = digest(b);
     j.result = { sha256, us: p.us, maxError };
     j.status = "Review";
-    const kp = nacl.sign.keyPair.fromSeed(hash("receipt/" + secret()));
-    const payload = JSON.stringify(pub(j));
-    j.receipt = {
-      payload,
-      signer: bs58.encode(kp.publicKey),
-      signature: bs58.encode(
-        nacl.sign.detached(Buffer.from(payload), kp.secretKey),
-      ),
-    };
+    j.receipt = receipt(j);
     await save("v1/results/" + j.id + "/" + sha256 + ".json", p.output);
     return commit();
   }
   if (a === "download") {
     check(buyer && j.status === "Paid", "Payment required.");
+    if (ai) return { output: j.labels };
     return {
       output: (
         await read("v1/results/" + j.id + "/" + j.result.sha256 + ".json")

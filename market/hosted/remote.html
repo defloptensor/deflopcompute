@@ -1,14 +1,185 @@
 <h1>Remote compute</h1>
-<p>
-  Pair two wallets for a paid job or run a private workload on a Modal T4.
-  Browser jobs in Market are still free.
-</p>
+<p>Buy image predictions, offer your GPU or pair privately for tensor jobs.</p>
 <div class="panel pad">
   <div id="loginInfo">Sign in to manage jobs across devices.</div>
   <button class="green" id="login">Sign in with Solana</button
   ><small>One-hour session. Signing in does not transfer funds.</small>
 </div>
 <div id="remoteInfo" role="status"></div>
+<style>
+  #networkStats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr));
+    gap: 12px;
+    margin: 20px 0;
+  }
+  #networkStats strong {
+    display: block;
+    font: 600 17px Jet;
+    overflow-wrap: anywhere;
+  }
+  #networkStats small,
+  #aiKind {
+    font: 500 11px/1.5 Jet;
+    letter-spacing: 0.07em;
+  }
+  #aiKind {
+    color: var(--hot);
+  }
+  #aiBox {
+    overflow-wrap: anywhere;
+  }
+  #aiBox .line {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  #aiBox .line button {
+    width: auto;
+    margin: 0;
+  }
+  #aiProvider {
+    max-width: 100%;
+  }
+  #aiPreview {
+    width: 112px;
+    height: 112px;
+    border-radius: 8px;
+  }
+  #aiBox p,
+  #aiProviderBox p {
+    margin: 10px 0;
+  }
+  #aiBox small,
+  #aiProviderBox small {
+    display: block;
+  }
+  #aiProviderBox summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+  #aiProviderBox summary::marker {
+    color: var(--hot);
+  }
+  #aiBox .aiSource {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  #aiBox .aiSource label {
+    flex: 1;
+    min-width: min(100%, 200px);
+    margin: 12px 0;
+  }
+  #aiBox .aiSource input {
+    padding: 8px;
+  }
+  #aiProviderBox {
+    margin-top: 14px;
+  }
+  #aiProviderBox[open] summary {
+    margin-bottom: 18px;
+  }
+  #aiProviderBox label {
+    margin: 16px 0 4px;
+  }
+  #aiPriceNet {
+    font: 13px Jet;
+  }
+  #aiBox button:disabled {
+    cursor: not-allowed;
+  }
+  #aiResult li {
+    padding: 8px 0;
+  }
+  #aiResult progress {
+    width: 100%;
+    display: block;
+    accent-color: var(--hot);
+  }
+</style>
+<h2 id="network">deFLOP Compute Network</h2>
+<a
+  id="aiLoginJump"
+  href="#providers"
+  data-jump="loginInfo"
+  style="color: var(--hot)"
+  >Sign in to request or provide AI compute ↑</a
+>
+<div id="aiBox" class="panel pad">
+  <div class="line">
+    <span id="aiKind">IMAGE CLASSIFICATION</span
+    ><button id="aiRefresh">Refresh network</button>
+  </div>
+  <div id="networkStats" aria-live="polite">
+    <div><small>OPEN OFFERS</small><strong id="aiCount">—</strong></div>
+    <div><small>PAID JOBS</small><strong id="aiPaid">—</strong></div>
+    <div><small>VOLUME · USDC</small><strong id="aiGross">—</strong></div>
+    <div><small>PROVIDER PAY · USDC</small><strong id="aiNet">—</strong></div>
+  </div>
+  <h3>Classify an image</h3>
+  <p>
+    Get five ImageNet predictions and confidence scores from a provider running
+    MobileNet. Review the result hash before paying to unlock the labels.
+  </p>
+  <label
+    >GPU provider<select id="aiProvider">
+      <option>Checking availability…</option>
+    </select></label
+  >
+  <small id="aiQuote" role="status"></small>
+  <div class="aiSource">
+    <img id="aiPreview" hidden alt="Cropped image to send" />
+    <label
+      >Choose an image<input
+        id="aiImage"
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+    /></label>
+  </div>
+  <small
+    >JPEG, PNG or WebP up to 10 MB. Only the 224 × 224 center crop is sent to
+    deFLOP and the selected provider. They can see and save it. Avoid sensitive
+    images.</small
+  >
+  <button id="aiRequest" class="green" disabled>
+    Send classification request
+  </button>
+  <small
+    >Pay after processing in USDC or deFLOP on Solana mainnet. SOL covers
+    network fees and any account rent. Predictions can be wrong.</small
+  >
+</div>
+<details open id="aiProviderBox" class="panel pad">
+  <summary>Offer your GPU · earn USDC</summary>
+  <p id="aiEarnings">Sign in to see earnings from paid classifications.</p>
+  <small
+    >Publish a single slot for 30 minutes. Your wallet address, stake tier and
+    price will be public. Stay online, refresh Remote jobs and approve each run.
+    Buyers can decline payment.</small
+  >
+  <label
+    >USDC per image<input
+      type="number"
+      id="aiPrice"
+      value="0.01"
+      min="0.001"
+      max="10"
+      step="0.000001"
+  /></label>
+  <p id="aiPriceNet"></p>
+  <button id="aiOffer">Publish one slot</button>
+  <small
+    >Requires WebGL. Sign the result with your wallet after inference. No
+    deposit is required.</small
+  >
+</details>
+<h2 id="remoteJobs">Remote jobs</h2>
+<div class="panel pad">
+  <label>Wallet history<select id="orders"></select></label>
+  <button id="sync">Refresh jobs</button>
+  <div id="orderInfo"></div>
+</div>
 <h2 id="utility">deFLOP on Solana</h2>
 <div class="panel pad">
   <small>MAINNET · PROVIDER STAKING</small>
@@ -103,16 +274,10 @@
   /></label>
   <button id="redeem">Pair wallets</button>
 </div>
-<h2 id="remoteJobs">Remote jobs</h2>
-<div class="panel pad">
-  <label>Wallet history<select id="orders"></select></label>
-  <button id="sync">Refresh jobs</button>
-  <div id="orderInfo"></div>
-</div>
 <h2 id="task">Workload</h2>
 <p>
   Choose a seeded tensor job. Use the same settings for a paired request or your
-  own Modal run. Local uploads stay in Market.
+  own Modal run. Uploads for local tensor jobs stay in Market.
 </p>
 <div class="panel pad">
   <label

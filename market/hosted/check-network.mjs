@@ -1,0 +1,221 @@
+import { build } from "esbuild";
+import nacl from "tweetnacl";
+import bs58 from "bs58";
+import jpeg from "jpeg-js";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Offline integration check. All wallets and the image are ephemeral.
+// Bundle the production handler with in-memory Blob storage. Block every
+// network request except the simulated payment RPC responses below.
+process.env.DEFLOP_SECRET = randomBytes(32).toString("hex");
+process.env.SOLANA_RPC = "https://rpc.invalid";
+const here = dirname(fileURLToPath(import.meta.url));
+globalThis.fetch = async () => {
+  throw Error("Unexpected network request");
+};
+const mock = `
+const db=new Map()
+export async function list({prefix}){return {blobs:[...db.keys()].filter(k=>k.startsWith(prefix)).map(pathname=>({pathname}))}}
+export async function get(path){const row=db.get(path);if(row)return {statusCode:200,stream:row.v,blob:{etag:row.etag}}}
+export async function put(path,v,opt){
+const old=db.get(path); if((!opt.allowOverwrite&&old)||(opt.ifMatch&&old?.etag!==opt.ifMatch))throw Error('precondition');
+db.set(path,{v,etag:String(Number(old?.etag||0)+1)})}
+export async function del(path){db.delete(path)}
+`;
+const dir = fs.mkdtempSync(join(tmpdir(), "deflop-check-"));
+const file = join(dir, "check.cjs");
+async function load() {
+  try {
+    await build({
+      stdin: {
+        contents:
+          'import handler from "./exchange.mjs"; import {classifyPixels} from "./mobilenet.mjs"; import weights from "./mobilenet.bin"; module.exports={handler,predict:rgb=>classifyPixels(rgb,weights)}',
+        resolveDir: here,
+      },
+      bundle: true,
+      target: "node22",
+      ignoreAnnotations: true,
+      platform: "node",
+      format: "cjs",
+      outfile: file,
+      loader: { ".bin": "binary" },
+      plugins: [
+        {
+          name: "testing",
+          setup(b) {
+            b.onResolve({ filter: /^@vercel\/blob$/ }, (a) => ({
+              path: a.path,
+              namespace: "mock",
+            }));
+            b.onLoad({ filter: /.*/, namespace: "mock" }, () => ({
+              contents: mock,
+            }));
+            b.onLoad({ filter: /utility\.mjs$/ }, () => ({
+              contents:
+                'export function readUtility(){return {ready:true,tier:"Standard"}}; export function plan(){throw Error("no")};',
+            }));
+          },
+        },
+      ],
+    });
+    return createRequire(import.meta.url)(file);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const { handler, predict } = await load();
+const wallets = [0, 1, 2].map(() => nacl.sign.keyPair());
+const sessions = [];
+const addr = (i) => bs58.encode(wallets[i].publicKey);
+const sign = (i, m) =>
+  bs58.encode(nacl.sign.detached(Buffer.from(m), wallets[i].secretKey));
+async function api(i, action, params = {}, fail = false) {
+  let response;
+  await handler(
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + sessions[i],
+      },
+      body: { action, ...params },
+    },
+    {
+      setHeader() {},
+      status() {
+        return this;
+      },
+      json(obj) {
+        response = obj;
+      },
+    },
+  );
+  if (fail !== null)
+    assert.equal(!!response.error, fail, action + " " + response.error);
+  return response;
+}
+for (let i = 0; i < 3; i++) {
+  const c = await api(i, "challenge", { wallet: addr(i) });
+  sessions[i] = (
+    await api(i, "login", {
+      challenge: c.challenge,
+      signature: sign(i, c.message),
+    })
+  ).session;
+}
+const amount = 10000;
+const { id } = await api(0, "aiOffer", { amount });
+assert.equal((await api(-1, "network")).offers.length, 1);
+const buf = jpeg.encode(
+  { width: 224, height: 224, data: Buffer.alloc(224 * 224 * 4, 100) },
+  88,
+).data;
+const image = "data:image/jpeg;base64," + buf.toString("base64");
+await api(0, "aiRequest", { id, image, amount }, true);
+await api(1, "aiRequest", { id, image, amount: 1 }, true);
+await api(1, "aiRequest", { id, image: "invalid", amount }, true);
+const j = await api(1, "aiRequest", { id, image, amount });
+assert(!j.image && !j.imagePath);
+await api(2, "aiRequest", { id, image, amount }, true);
+await api(2, "status", { id }, true);
+assert.equal((await api(0, "status", { id })).image, image);
+assert.equal((await api(-1, "network")).offers.length, 0);
+const labels = await predict(
+  jpeg.decode(buf, { formatAsRGBA: false, useTArray: true }).data,
+);
+const us = 1,
+  body = (labels, i) => ({
+    id,
+    labels,
+    us,
+    signature: sign(
+      i,
+      JSON.stringify([
+        "deFLOP classification v1",
+        id,
+        j.inputHash,
+        labels.map(({ label, score }) => [label, score]),
+        us,
+      ]),
+    ),
+  });
+await api(0, "aiComplete", body(labels, 1), true);
+await api(
+  0,
+  "aiComplete",
+  body(
+    labels.map((x) => ({ ...x, label: x.label + "bad" })),
+    0,
+  ),
+  true,
+);
+const review = await api(0, "aiComplete", body(labels, 0));
+assert(review.result.verified);
+assert(!JSON.stringify(review).includes(labels[0].label));
+await api(1, "download", { id }, true);
+let finalized = false;
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, "https://rpc.invalid");
+  const { method, params } = JSON.parse(options.body);
+  const data = {
+    getGenesisHash: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    getAccountInfo: { context: { slot: 1 } },
+    getLatestBlockhash: {
+      value: { blockhash: addr(0), lastValidBlockHeight: 500 },
+    },
+    simulateTransaction: { value: { err: null } },
+    getSignatureStatuses: {
+      value: [
+        {
+          confirmationStatus: finalized ? "finalized" : "confirmed",
+          err: null,
+        },
+      ],
+    },
+  };
+  if (method === "sendTransaction")
+    data.sendTransaction = bs58.encode(
+      Buffer.from(params[0], "base64").subarray(1, 65),
+    );
+  assert(Object.hasOwn(data, method), method);
+  return Response.json({ result: data[method] });
+};
+const b = Buffer.from((await api(1, "prepare", { id })).wire, "base64");
+b.set(nacl.sign.detached(b.subarray(65), wallets[1].secretKey), 1);
+await api(2, "submit", { id, wire: b.toString("base64") }, true);
+const tampered = Buffer.from(b);
+tampered[2] ^= 1;
+await api(1, "submit", { id, wire: tampered.toString("base64") }, true);
+await api(1, "submit", { id, wire: b.toString("base64") });
+assert.equal((await api(1, "status", { id })).status, "Pending");
+await api(1, "download", { id }, true);
+assert.equal((await api(0, "aiList")).earnings.paid, 0);
+finalized = true;
+assert.equal((await api(1, "status", { id })).status, "Paid");
+assert.equal((await api(0, "status", { id })).status, "Paid");
+await api(2, "download", { id }, true);
+assert.deepEqual((await api(1, "download", { id })).output, labels);
+assert.deepEqual((await api(-1, "network")).stats, {
+  gross: 10000,
+  paid: 1,
+  net: 9500,
+  fee: 500,
+});
+assert.equal((await api(0, "aiList")).earnings.net, 9500);
+assert.equal((await api(1, "aiList")).earnings.net, 0);
+// Two buyers trying to reserve a single slot must never both succeed.
+const offer = await api(0, "aiOffer", { amount });
+const requests = await Promise.all(
+  [1, 2].map((i) => api(i, "aiRequest", { id: offer.id, image, amount }, null)),
+);
+assert.equal(requests.filter((r) => r.status === "Requested").length, 1);
+assert.equal(requests.filter((r) => r.error).length, 1);
+console.log(
+  "AI classification, authentication, privacy, state and settlement checks passed using mocked RPC & Blob",
+);

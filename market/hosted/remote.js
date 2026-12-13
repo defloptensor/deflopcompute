@@ -23,6 +23,8 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     busy = false;
   function clear() {
     resetStake();
+    resetImage();
+    earned(null);
     $("walletSelect").replaceChildren();
     $("walletSelect").hidden = true;
     $("walletSummary").replaceChildren();
@@ -30,6 +32,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       "Sign in to see private requests and payments.";
     $("jobsLogin").textContent = "Sign in with Solana";
     session = owner = "";
+    populate();
     job = null;
     for (const id of ["orders", "orderInfo", "remoteInfo"])
       $(id).replaceChildren();
@@ -37,6 +40,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     $("codeLabel").hidden = $("cloudHost").hidden = $("buyPanel").hidden = true;
     $("loginInfo").textContent = "Sign in to manage jobs across devices.";
     $("login").textContent = "Sign in with Solana";
+    $("aiLoginJump").hidden = false;
   }
   function show(msg) {
     $("remoteInfo").textContent = msg;
@@ -53,7 +57,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         await fn();
         if ($("remoteInfo").textContent === "Working…") show("");
       } catch (e) {
-        if (e.message.includes("expired")) clear();
+        if (e.message.startsWith("Session expired")) clear();
         show(e.message);
         $(
           location.hash === "#jobs" ? "walletHistory" : "remoteInfo",
@@ -87,6 +91,262 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     if (!session || account()?.address !== owner)
       throw Error("Connect your wallet and sign in first.");
   }
+  let listings = [],
+    image = "",
+    epoch = 0;
+  const modelPath = "/inference.js";
+  function resetImage() {
+    image = "";
+    $("aiImage").value = "";
+    $("aiPreview").hidden = true;
+    $("aiPreview").removeAttribute("src");
+  }
+  function pick() {
+    const available = listings.filter(
+      (o) => o.provider !== owner && o.expires > Date.now(),
+    );
+    return $("aiProvider").value === "auto"
+      ? available[0]
+      : available.find((o) => o.id === $("aiProvider").value);
+  }
+  function showQuote() {
+    const o = pick();
+    $("aiRequest").disabled = !o || !image;
+    $("aiQuote").textContent = o
+      ? o.provider +
+        " · " +
+        price(o.amount) +
+        " including " +
+        price(split(o.amount).fee) +
+        " fee · expires " +
+        new Date(o.expires).toLocaleTimeString()
+      : "No available offers from other wallets. Refresh later or offer your GPU.";
+  }
+  function populate() {
+    const select = $("aiProvider"),
+      previous = select.value;
+    const offers = listings.filter(
+      (o) => o.provider !== owner && o.expires > Date.now(),
+    );
+    select.replaceChildren(
+      new Option("Auto-match · lowest price", "auto"),
+      ...offers.map(
+        (o) =>
+          new Option(
+            o.provider.slice(0, 5) +
+              "…" +
+              o.provider.slice(-5) +
+              " · " +
+              o.tier +
+              " · " +
+              price(o.amount),
+            o.id,
+          ),
+      ),
+    );
+    if (offers.some((o) => o.id === previous)) select.value = previous;
+    select.disabled = !offers.length;
+    showQuote();
+  }
+  async function network() {
+    const n = ++epoch;
+    try {
+      const { offers, stats } = await api("network");
+      if (n !== epoch) return;
+      listings = offers.sort((a, b) => a.amount - b.amount);
+      $("aiCount").textContent = listings.length;
+      $("aiPaid").textContent = stats.paid;
+      $("aiGross").textContent = units(stats.gross);
+      $("aiNet").textContent = units(stats.net);
+      populate();
+    } catch {
+      if (n !== epoch) return;
+      listings = [];
+      populate();
+      for (const id of ["aiCount", "aiPaid", "aiGross", "aiNet"])
+        $(id).textContent = "—";
+      $("aiQuote").textContent =
+        "Could not load offers. Refresh the network to retry.";
+    }
+  }
+  function earned(e) {
+    $("aiEarnings").textContent = e
+      ? price(e.net) + " earned · " + e.paid + " paid classifications"
+      : "Sign in to see earnings from paid classifications.";
+  }
+  $("aiProvider").onchange = showQuote;
+  $("aiRefresh").onclick = wrap(async () => {
+    await network();
+    if (session) await sync($("orders").value);
+  });
+  $("aiImage").onchange = wrap(async () => {
+    const file = $("aiImage").files[0];
+    image = "";
+    $("aiPreview").hidden = true;
+    showQuote();
+    if (!file) return;
+    if (
+      !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+      file.size > 10000000
+    )
+      throw Error("Choose a JPEG, PNG or WebP up to 10 MB.");
+    const bitmap = await createImageBitmap(file);
+    try {
+      if ($("aiImage").files[0] !== file) return;
+      const canvas = document.createElement("canvas"),
+        side = Math.min(bitmap.width, bitmap.height);
+      canvas.width = canvas.height = 224;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "white";
+      ctx.fillRect(0, 0, 224, 224);
+      ctx.drawImage(
+        bitmap,
+        (bitmap.width - side) / 2,
+        (bitmap.height - side) / 2,
+        side,
+        side,
+        0,
+        0,
+        224,
+        224,
+      );
+      image = canvas.toDataURL("image/jpeg", 0.9);
+      $("aiPreview").src = image;
+      $("aiPreview").hidden = false;
+      showQuote();
+    } finally {
+      bitmap.close();
+    }
+  });
+  function offerPrice() {
+    const el = $("aiPrice");
+    const amount = Math.round(Number(el.value) * 1e6);
+    return el.validity.valid && amount >= 1000 && amount <= 10000000
+      ? amount
+      : 0;
+  }
+  $("aiPrice").oninput = () => {
+    const n = offerPrice();
+    $("aiPriceNet").textContent = n
+      ? "You receive " + price(split(n).net) + " after the 5% fee."
+      : "Enter 0.001 to 10 USDC with up to six decimals.";
+  };
+  $("aiPrice").oninput();
+  async function openJob(j) {
+    render(j);
+    $("remoteJobs").scrollIntoView();
+    await sync(j.id);
+    await network();
+  }
+  $("aiOffer").onclick = wrap(async () => {
+    check();
+    const amount = offerPrice();
+    if (!amount) throw Error("Check your classification price.");
+    show("Testing MobileNet on your browser GPU…");
+    try {
+      const { validateProviderGPU } = await import(modelPath);
+      await validateProviderGPU();
+      check();
+      if (amount !== offerPrice())
+        throw Error("Price changed. Review it and publish again.");
+      show("Working…");
+      await openJob(await api("aiOffer", { amount }));
+    } catch (e) {
+      show("");
+      throw e;
+    }
+  });
+  $("aiRequest").onclick = wrap(async () => {
+    check();
+    const o = pick();
+    if (!o || !image)
+      throw Error("Refresh the network and select an image and provider.");
+    if (
+      !confirm(
+        "Share the image crop with deFLOP and provider " +
+          o.provider +
+          "?\n\n" +
+          price(o.amount) +
+          " to unlock predictions after processing. No payment is made now.",
+      )
+    )
+      return;
+    const j = await api("aiRequest", { id: o.id, amount: o.amount, image });
+    resetImage();
+    await openJob(j);
+  });
+  const signedLabels = (j, labels, us) =>
+    new TextEncoder().encode(
+      JSON.stringify([
+        "deFLOP classification v1",
+        j.id,
+        j.inputHash,
+        labels.map(({ label, score }) => [label, score]),
+        us,
+      ]),
+    );
+  async function infer(j) {
+    check();
+    if (!j.image || (await hash(decode(j.image.split(",")[1]))) !== j.inputHash)
+      throw Error("Image checksum mismatch. Refresh the job.");
+    show("Running MobileNet on the provider GPU…");
+    const { classify } = await import(modelPath);
+    const start = performance.now();
+    const labels = (await classify(j.image)).map(({ label, score }) => ({
+      label,
+      score,
+    }));
+    const us = Math.max(1, Math.round((performance.now() - start) * 1e3));
+    check();
+    if (owner !== j.provider || job?.id !== j.id)
+      throw Error("Job changed. Refresh and retry.");
+    show("Sign the predictions with your provider wallet.");
+    const [s] = await wallet().features["solana:signMessage"].signMessage({
+      account: account(),
+      message: signedLabels(j, labels, us),
+    });
+    check();
+    show("Verifying predictions…");
+    render(
+      await api("aiComplete", {
+        id: j.id,
+        labels,
+        us,
+        signature: bs58.encode(s.signature),
+      }),
+    );
+    show("");
+    $("remoteJobs").scrollIntoView();
+  }
+  async function results(j) {
+    const { output } = await api("download", { id: j.id });
+    const raw = JSON.stringify(output);
+    if (
+      (await hash(new TextEncoder().encode(raw))) !== j.result.sha256 ||
+      !nacl.sign.detached.verify(
+        signedLabels(j, output, j.result.us),
+        bs58.decode(j.result.signature),
+        bs58.decode(j.provider),
+      )
+    )
+      throw Error("Predictions do not match the provider receipt.");
+    check();
+    if (job?.id !== j.id) return;
+    const list = document.createElement("ol");
+    list.id = "aiResult";
+    for (const { label, score } of output) {
+      const item = document.createElement("li"),
+        bar = document.createElement("progress");
+      bar.max = 1;
+      bar.value = score;
+      item.append(label + " · " + (100 * score).toFixed(2) + "%", bar);
+      list.append(item);
+    }
+    $("aiResult")?.remove();
+    $("orderInfo").append(list);
+    list.scrollIntoView({ block: "center" });
+  }
+
   function params() {
     const seed = +$("rseed").value;
     if (!Number.isInteger(seed) || seed < 0 || seed > 2147483647)
@@ -138,9 +398,11 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         j.status +
           " · " +
           (owner === j.provider ? "Provider" : "Buyer") +
-          (j.n
-            ? " · " + j.op + " · " + j.n + "² · " + price(j.amount)
-            : " · " + price(j.rate) + " / TFLOP"),
+          (j.kind === "classification"
+            ? " · MobileNet · " + price(j.amount)
+            : j.n
+              ? " · " + j.op + " · " + j.n + "² · " + price(j.amount)
+              : " · " + price(j.rate) + " / TFLOP"),
         link,
       );
     }
@@ -148,7 +410,8 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     box.replaceChildren();
     $("cloudHost").hidden = $("buyPanel").hidden = true;
     if (!j) return;
-    const host = owner === j.provider;
+    const host = owner === j.provider,
+      ai = j.kind === "classification";
     function line(s) {
       const p = document.createElement("p");
       p.textContent = s;
@@ -159,14 +422,16 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       b.textContent = s;
       b.onclick = wrap(fn);
       box.append(b);
+      return b;
     }
     line(
       j.status +
         " · " +
         (host ? "Provider" : "Buyer") +
         " · " +
-        price(j.rate) +
-        " / TFLOP",
+        (ai
+          ? "MobileNet · " + price(j.amount) + " / image"
+          : price(j.rate) + " / TFLOP"),
     );
     line("Provider · " + j.provider);
     if (j.buyer) line("Buyer · " + j.buyer);
@@ -192,16 +457,30 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       );
     if (["Open", "Requested", "Paired"].includes(j.status)) {
       line("Execution deadline · " + new Date(j.expires).toLocaleString());
-      button("Cancel job", async () =>
-        render(await api("cancel", { id: j.id })),
-      );
+      button("Cancel job", async () => {
+        render(await api("cancel", { id: j.id }));
+        if (ai) await network();
+      });
+      if (ai)
+        line(
+          j.expires < Date.now()
+            ? "Expired. Start a new classification."
+            : j.status === "Open"
+              ? "Waiting for a buyer. Use Refresh jobs to check for a request."
+              : host
+                ? "Run MobileNet, then sign the result. You can decline by cancelling."
+                : "Waiting for the provider. Use Refresh jobs to check for a result.",
+        );
     }
     if (!host && j.status === "Paired") {
       $("buyPanel").hidden = false;
       quote();
       button("Choose workload", () => $("task").scrollIntoView());
     }
-    if (host && j.status === "Requested") {
+    if (ai && host && j.status === "Requested" && j.expires > Date.now()) {
+      button("Classify on GPU", () => infer(j)).id = "aiRun";
+    }
+    if (!ai && host && j.status === "Requested") {
       button("Run on browser GPU", () => work(j, false));
       $("cloudHost").hidden = false;
       button("Use Modal instead", () => $("cloudSetup").scrollIntoView());
@@ -217,9 +496,23 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         JSON.parse(c.payload).result.sha256 !== j.result.sha256
       )
         throw Error("Invalid receipt");
-      line(
-        "CPU check passed · Max error " + j.result.maxError.toExponential(2),
-      );
+      if (ai) {
+        if (!j.result.verified) throw Error("Unverified classification");
+        line(
+          "Model check passed · Provider runtime " +
+            (j.result.us / 1e6).toFixed(2) +
+            " s",
+        );
+        if (j.status === "Review")
+          line(
+            host
+              ? "Result submitted. Earnings count only after the buyer pays."
+              : "Payment unlocks five predictions. Model verification does not guarantee accurate predictions.",
+          );
+      } else
+        line(
+          "CPU check passed · Max error " + j.result.maxError.toExponential(2),
+        );
       line("Output SHA-256 · " + j.result.sha256);
       button("Signed receipt", () =>
         saveFile(new Blob([JSON.stringify(c)]), "deflop-" + j.id + ".json"),
@@ -242,7 +535,10 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       box.append(a);
     }
     if (j.pending) button("Check confirmation", () => sync(j.id));
-    if (!host && j.status === "Paid")
+    if (ai && j.status === "Paid") network();
+    if (ai && !host && j.status === "Paid")
+      button("View verified predictions", () => results(j));
+    if (!ai && !host && j.status === "Paid")
       button("Download tensor", async () => {
         const b = decode((await api("download", { id: j.id })).output);
         if ((await hash(b)) !== j.result.sha256)
@@ -252,7 +548,12 @@ export function setupRemote({ account, wallet, refresh, connect }) {
   }
   async function sync(select) {
     check();
-    const rows = (await api("list")).ids;
+    const [regular, classifier] = await Promise.all([
+      api("list"),
+      api("aiList"),
+    ]);
+    const rows = [...regular.ids, ...classifier.ids].sort();
+    earned(classifier.earnings);
     if (select && !rows.includes(select)) rows.unshift(select);
     $("orders").replaceChildren(
       ...rows.map(
@@ -260,7 +561,8 @@ export function setupRemote({ account, wallet, refresh, connect }) {
           new Option(
             new Date(9999999999999 - Number(id.slice(0, 13))).toLocaleString() +
               " · " +
-              id.slice(-8),
+              id.slice(-8) +
+              (classifier.ids.includes(id) ? " · MobileNet" : ""),
             id,
           ),
       ),
@@ -280,8 +582,16 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         owner.slice(-5)
       : "No requests for this wallet yet.";
     render(null);
-    if ($("orders").value)
-      render(await api("status", { id: $("orders").value }));
+    if ($("orders").value) {
+      const current = await api("status", { id: $("orders").value });
+      render(current);
+      if (
+        current.kind === "classification" &&
+        current.status === "Paid" &&
+        current.provider === owner
+      )
+        earned((await api("aiList")).earnings);
+    }
   }
   $("login").onclick = wrap(async () => {
     if (!account()) {
@@ -304,7 +614,8 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     session = r.session;
     $("loginInfo").textContent = "Signed in · " + owner;
     $("login").textContent = "Renew session";
-    await sync();
+    $("aiLoginJump").hidden = true;
+    await Promise.all([sync(), network()]);
     await position();
   });
   $("walletSelect").onchange = wrap(() => sync($("walletSelect").value));
@@ -608,5 +919,6 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  network();
   return clear;
 }
