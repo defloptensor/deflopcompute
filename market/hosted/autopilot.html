@@ -1,0 +1,175 @@
+<style>
+  #pilot {
+    overflow-wrap: anywhere;
+  }
+  #pilot .gridP {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+    gap: 16px;
+    margin: 18px 0;
+  }
+  #pilot label {
+    display: grid;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  #pilot input,
+  #pilot select {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  #pilot .statsP {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    justify-content: space-between;
+    border-block: 1px solid #383b41;
+    padding: 16px 0;
+    margin: 18px 0;
+    font: 13px Jet;
+  }
+  #pilot .rowP {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 0;
+    border-bottom: 1px solid #31353a;
+  }
+  #pilot .rowP div {
+    flex: 1;
+    min-width: 0;
+  }
+  #pilot img {
+    height: 54px;
+    width: 54px;
+    border-radius: 6px;
+  }
+  #pilot small {
+    display: block;
+    line-height: 1.6;
+  }
+  #pilot button {
+    margin: 5px 4px 5px 0;
+  }
+  #pilot button:disabled {
+    opacity: 0.5;
+  }
+  #pilot [hidden] {
+    display: none;
+  }
+  #pilotStatus {
+    color: var(--hot);
+    margin: 14px 0;
+  }
+</style>
+<h2 id="autopilot">Autopilot</h2>
+<div class="panel pad" id="pilot">
+  <strong>Batch image classification</strong>
+  <p>
+    Queue up to 12 images. Run MobileNet here or match each image to a provider.
+    Keep this tab open while the queue runs.
+  </p>
+  <div class="gridP">
+    <label
+      >Agent name<input id="apName" value="Vision 01" maxlength="32"
+    /></label>
+    <label
+      >Execution<select id="apMode">
+        <option value="local">Browser GPU · Free</option>
+        <option value="remote">Compute Network · Paid</option>
+      </select></label
+    >
+    <label
+      >Time between jobs<select id="apDelay">
+        <option value="0">Immediately</option>
+        <option value="60">1 minute</option>
+        <option value="300">5 minutes</option>
+      </select></label
+    >
+  </div>
+  <div hidden id="apPolicy">
+    <div class="gridP">
+      <label
+        >Per job · USDC<input
+          id="apMax"
+          type="number"
+          min=".001"
+          max="10"
+          step=".000001"
+          value="0.10"
+      /></label>
+      <label
+        >Batch cap · USDC<input
+          id="apCap"
+          type="number"
+          min=".001"
+          max="120"
+          step=".000001"
+          value="0.50"
+      /></label>
+      <label
+        >Daily cap · USDC<input
+          id="apDay"
+          type="number"
+          min=".001"
+          max="1000"
+          step=".000001"
+          value="1"
+      /></label>
+      <label
+        >Matching<select id="apSort">
+          <option value="price">Lowest price</option>
+          <option value="speed">Fastest observed</option>
+          <option value="quality">Highest completion rate</option>
+        </select></label
+      >
+      <label
+        >Provider tier<select id="apTier">
+          <option value="">Any tier</option>
+          <option>Bronze</option>
+          <option>Silver</option>
+          <option>Gold</option>
+          <option>Enterprise</option>
+        </select></label
+      >
+      <label
+        >Retries on cancellation or expiry<select id="apRetry">
+          <option value="0">None</option>
+          <option value="1">One new provider</option>
+          <option value="2">Two new providers</option>
+        </select></label
+      >
+    </div>
+    <small
+      >Sign in above. Limits count submitted quotes, including retries, for this
+      wallet in this browser (UTC day). Clearing site data resets history.
+      Rankings use this browser’s previous runs. Each payment requires approval
+      in USDC or deFLOP. Network costs and swap price changes are
+      separate.</small
+    >
+    <p id="apOffers"></p>
+    <button id="apRefresh">Check providers</button>
+  </div>
+  <label
+    >Images · JPEG, PNG or WebP up to 10 MB each<input
+      type="file"
+      multiple
+      accept="image/jpeg,image/png,image/webp"
+      id="apFiles"
+  /></label>
+  <small
+    >Each image is cropped to a 224 × 224 square. Browser jobs keep the image on
+    this device.</small
+  >
+  <div class="statsP">
+    <span id="apCount">0 images</span><span id="apCost">Free</span
+    ><span id="apState">Idle</span>
+  </div>
+  <button class="green" id="apStart">Start agent</button
+  ><button id="apStop" disabled>Stop queue</button
+  ><button id="apExport" disabled>Export run</button>
+  <div role="status" id="pilotStatus"></div>
+  <div id="apQueue"></div>
+</div>

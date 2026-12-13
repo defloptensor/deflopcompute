@@ -1,3 +1,4 @@
+import {setupPilot} from "./autopilot.js";
 import { treasury, split } from "./constants.mjs";
 import bs58 from "bs58";
 import nacl from "tweetnacl";
@@ -22,6 +23,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     job = null,
     busy = false;
   function clear() {
+    resetPilot();
     resetStake();
     resetImage();
     earned(null);
@@ -923,6 +925,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  const resetPilot=setupPilot({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath});
   network();
   return clear;
 }
