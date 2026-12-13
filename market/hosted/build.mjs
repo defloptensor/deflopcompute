@@ -2,8 +2,8 @@ import fs from "node:fs";
 import { build } from "esbuild";
 const root = "hosted/deflop-market/",
   outdir = root + "public/";
-fs.mkdirSync(outdir, {recursive:true});
-fs.mkdirSync(root+"api", {recursive:true});
+fs.mkdirSync(outdir, { recursive: true });
+fs.mkdirSync(root + "api", { recursive: true });
 const copy = (from, to) => fs.copyFileSync(from, outdir + to);
 for (const file of [
   "style.css",
@@ -55,6 +55,14 @@ function splice(s, a, b, t) {
   return s.slice(0, i) + t + s.slice(j);
 }
 html = html
+  .replace(
+    "<b>Infrastructure</b",
+    '<a href="#providers" data-jump="utility">deFLOP staking</a><b>Infrastructure</b',
+  )
+  .replace(
+    "Run a job →</a>",
+    'Run a job →</a><a href="#providers" data-jump="utility">Stake deFLOP</a>',
+  )
   .replace("Local compute market", "Compute marketplace")
   .replace("Provider settings", "Remote jobs")
   .replace("List your GPU →", "Share your GPU →")

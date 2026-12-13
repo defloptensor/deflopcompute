@@ -3,6 +3,7 @@ import * as t from "@solana-program/token";
 import { getAddMemoInstruction } from "@solana-program/memo";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
+import { split, treasury, reserve } from "./hosted/constants.mjs";
 export const program = "5Jv6GvnLTKymZNvK53g2neu4XgERwP2XpiGnTsiRYfTB";
 const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
   tokenProgram = t.TOKEN_PROGRAM_ADDRESS;
@@ -53,18 +54,29 @@ export async function build(j, action, lifetime) {
       }),
     );
   }
-  if (action === "pay")
-    ix.push(
-      t.getTransferCheckedInstruction({
-        source,
-        mint,
-        destination,
-        authority: payer,
-        amount,
-        decimals: 6,
-      }),
-    );
-  else {
+  if (action === "pay") {
+    const shares =
+      j.protocol === 1
+        ? split(j.amount)
+        : { net: j.amount, fee: 0, reserve: 0 };
+    for (const [to, n] of [
+      [destination, shares.net],
+      [await ata(treasury), shares.fee - shares.reserve],
+      [reserve, shares.reserve],
+    ]) {
+      if (!n) continue;
+      ix.push(
+        t.getTransferCheckedInstruction({
+          source,
+          mint,
+          destination: to,
+          authority: payer,
+          amount: BigInt(n),
+          decimals: 6,
+        }),
+      );
+    }
+  } else {
     const job = Buffer.from(j.id, "hex");
     const pda = async (...seeds) =>
       (await k.getProgramDerivedAddress({ programAddress: program, seeds }))[0];

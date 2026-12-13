@@ -9,6 +9,68 @@
   ><small>One-hour session. Signing in does not transfer funds.</small>
 </div>
 <div id="remoteInfo" role="status"></div>
+<h2 id="utility">deFLOP on Solana</h2>
+<div class="panel pad">
+  <small>MAINNET · PROVIDER STAKING</small>
+  <h3 id="tier">Sign in to see your stake</h3>
+  <p id="holdings"></p>
+  <p>
+    Stake to display a provider tier on new invitations. No yield or slashing.
+    Request unstaking to start a seven-day cooldown on the full position. Your
+    badge pauses immediately. Withdraw after the countdown.
+  </p>
+  <small>Bronze 100K · Silver 500K · Gold 1M · Enterprise 5M</small>
+  <p>
+    <a
+      href="https://explorer.solana.com/address/CjkVGbzXLDfNdNiXKmf5fJapVY27Db2T6j2NWmLHUkfR"
+      target="_blank"
+      rel="noopener"
+      >Staking program ↗</a
+    >
+    · Unaudited, upgradeable by the treasury. Only stake what you can risk.
+  </p>
+  <label
+    >Amount in deFLOP<input
+      id="stakeUnits"
+      type="text"
+      inputmode="decimal"
+      placeholder="0.00"
+  /></label>
+  <button id="loadStake">Refresh position</button>
+  <button hidden class="green" id="stake">Review stake</button>
+  <button hidden id="exit">Request unstaking</button>
+  <button hidden id="withdraw">Withdraw stake</button>
+  <p id="cooldown"></p>
+</div>
+<div class="panel pad">
+  <small>MARKETPLACE FEES · BUYBACK AND BURN</small>
+  <h3 id="reserveAmount">Loading reserve…</h3>
+  <p>
+    New invitations include a 5% fee in the quoted job price. Half the fee goes
+    to a treasury-controlled USDC reserve. Both amounts round down to whole
+    micro-USDC. Older invitations keep their original terms.
+  </p>
+  <p>
+    The treasury signs each buyback. Jupiter swaps reserve USDC for deFLOP and
+    the transaction burns the minimum quoted output. Any extra tokens go to the
+    treasury. Anyone can deposit into the reserve.
+  </p>
+  <a
+    href="https://explorer.solana.com/address/29bgGqjm7srQqQyJ3em8n9mqeorVYzneDGDJDXtBEzFB"
+    target="_blank"
+    rel="noopener"
+    >Reserve account ↗</a
+  >
+  ·
+  <a
+    href="https://explorer.solana.com/address/krBNmCgWwbp679ppanisgdbnDTLWZLJ68uEoB2ifLop"
+    target="_blank"
+    rel="noopener"
+    >deFLOP mint ↗</a
+  >
+  <button hidden class="green" id="buyback">Review reserve buyback</button>
+</div>
+<p id="utilityTx" role="status"></p>
 <h2 id="listing">Share a GPU</h2>
 <p>
   Set a price and share a single-use invitation with a buyer. You review each

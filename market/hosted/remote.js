@@ -1,3 +1,4 @@
+import { treasury, split } from "./constants.mjs";
 import bs58 from "bs58";
 import nacl from "tweetnacl";
 import { record } from "./browser.js";
@@ -21,6 +22,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     job = null,
     busy = false;
   function clear() {
+    resetStake();
     $("walletSelect").replaceChildren();
     $("walletSelect").hidden = true;
     $("walletSummary").replaceChildren();
@@ -107,7 +109,12 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         (job?.rate || 0)) /
         1e12,
     );
-    $("rquote").textContent = "Job total · " + price(amount);
+    $("rquote").textContent =
+      "Job total · " +
+      price(amount) +
+      (amount && job?.protocol === 1
+        ? " including " + price(split(amount).fee) + " fee"
+        : "");
     return amount;
   }
   for (const id of ["rn", "rsteps", "rop"]) $(id).onchange = quote;
@@ -163,6 +170,14 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     );
     line("Provider · " + j.provider);
     if (j.buyer) line("Buyer · " + j.buyer);
+    if (j.protocol === 1) line("Provider tier at invitation · " + j.tier);
+    if (j.shares)
+      line(
+        "Provider receives " +
+          price(j.shares.net) +
+          " · Fee " +
+          price(j.shares.fee),
+      );
     if (j.n)
       line(
         j.op +
@@ -210,8 +225,13 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         saveFile(new Blob([JSON.stringify(c)]), "deflop-" + j.id + ".json"),
       );
     }
-    if (!host && j.status === "Review")
+    if (!host && j.status === "Review") {
       button("Pay " + price(j.amount), () => pay(j));
+      button("Pay with deFLOP", () => pay(j, true));
+      line(
+        "Jupiter swaps deFLOP to USDC and pays the job in one transaction. Any excess USDC stays in your wallet. Quotes expire before switching currency.",
+      );
+    }
     const sig = j.pending?.sig || j.tx?.pay || j.previous;
     if (sig) {
       const a = document.createElement("a");
@@ -285,6 +305,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     $("loginInfo").textContent = "Signed in · " + owner;
     $("login").textContent = "Renew session";
     await sync();
+    await position();
   });
   $("walletSelect").onchange = wrap(() => sync($("walletSelect").value));
   $("jobsLogin").onclick = () => {
@@ -408,20 +429,168 @@ export function setupRemote({ account, wallet, refresh, connect }) {
   }
   $("cloudHost").onclick = wrap(() => work(job, true));
   $("cloudJob").onclick = wrap(() => work(params(), true));
-  async function pay(j) {
+  const units = (x) =>
+    (Number(x) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 6 });
+  let timer;
+  function resetStake() {
+    clearInterval(timer);
+    for (const id of ["stake", "exit", "withdraw", "buyback"])
+      $(id).hidden = true;
+    $("tier").textContent = "Sign in to see your stake";
+    for (const id of ["cooldown", "holdings", "utilityTx"])
+      $(id).textContent = "";
+    $("stakeUnits").value = "";
+  }
+  function reserveInfo(s) {
+    $("reserveAmount").textContent = price(Number(s.reserve)) + " reserved";
+  }
+  api("reserve")
+    .then(reserveInfo)
+    .catch(
+      () =>
+        ($("reserveAmount").textContent =
+          "Reserve unavailable. Refresh after sign-in."),
+    );
+  async function position() {
     check();
+    const s = await api("utility");
+    check();
+    reserveInfo(s);
+    clearInterval(timer);
+    $("tier").textContent = s.tier + " · " + units(s.stake) + " deFLOP locked";
+    $("holdings").textContent =
+      units(s.balance) + " deFLOP available in your associated account";
+    $("buyback").hidden = owner !== treasury;
+    $("buyback").disabled = !Number(s.reserve);
+    $("stake").hidden = !s.live || !!s.unlock;
+    $("exit").hidden = !s.live || !!s.unlock || !Number(s.stake);
+    const tick = () => {
+      const t = s.unlock - Math.floor(Date.now() / 1000);
+      $("withdraw").hidden = !s.live || !s.unlock || t > 0;
+      $("cooldown").textContent = !s.live
+        ? "Mainnet program unavailable"
+        : !s.unlock
+          ? ""
+          : t <= 0
+            ? "Ready to withdraw"
+            : Math.floor(t / 86400) +
+              "d " +
+              Math.floor((t % 86400) / 3600) +
+              "h " +
+              Math.floor((t % 3600) / 60) +
+              "m " +
+              (t % 60) +
+              "s remaining · " +
+              new Date(s.unlock * 1000).toLocaleString();
+    };
+    tick();
+    if (s.unlock) timer = setInterval(tick, 1000);
+  }
+  $("loadStake").onclick = wrap(async () => {
+    if (!session) throw Error("Sign in with Solana above first.");
+    await position();
+  });
+  for (const action of ["stake", "exit", "withdraw", "buyback"])
+    $(action).onclick = wrap(async () => {
+      check();
+      let amount;
+      if (action === "stake") {
+        const raw = $("stakeUnits").value.trim();
+        if (!/^\d{1,9}(\.\d{1,6})?$/.test(raw) || !Number(raw))
+          throw Error("Enter a positive amount with up to six decimals.");
+        amount = String(Math.round(Number(raw) * 1e6));
+      }
+      const r = await api(action, { amount });
+      check();
+      const title = {
+        stake:
+          "Lock " +
+          units(r.units) +
+          " deFLOP. A seven-day cooldown begins only when you request unstaking. This program is unaudited.",
+        exit:
+          "Start seven-day cooldown for all " +
+          units(r.units) +
+          " deFLOP? You cannot add stake during cooldown.",
+        withdraw: "Withdraw " + units(r.units) + " deFLOP to your wallet?",
+        buyback:
+          "Use " +
+          price(Number(r.input)) +
+          " from the treasury reserve. Burn " +
+          units(r.min) +
+          " deFLOP. Any output above that amount remains in the treasury.",
+      };
+      if (
+        !confirm(
+          "Solana mainnet · " +
+            title[action] +
+            "\nEstimated SOL debit including fees and rent: " +
+            r.solDebit / 1e9,
+        )
+      )
+        return;
+      const [tx] = await wallet().features[
+        "solana:signTransaction"
+      ].signTransaction({
+        account: account(),
+        chain: "solana:mainnet",
+        transaction: decode(r.wire),
+      });
+      check();
+      const sig = bs58.encode(tx.signedTransaction.slice(1, 65));
+      const link = document.createElement("a");
+      link.href = "https://explorer.solana.com/tx/" + sig;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "Check transaction on Explorer ↗";
+      $("utilityTx").replaceChildren(link);
+      $("utilityTx").scrollIntoView({ block: "center" });
+      await api("utilitySubmit", {
+        wire: encode(tx.signedTransaction),
+        permit: r.permit,
+      });
+      for (let i = 0; i < 16; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        check();
+        const { state } = await api("utilityStatus", { sig });
+        link.textContent = state + " · View on Explorer ↗";
+        if (state === "Failed" || state === "finalized") {
+          await position();
+          return;
+        }
+      }
+      show("Confirmation pending. Check Explorer before retrying.");
+    });
+  async function pay(j, payToken = false) {
+    check();
+    const { wire, input, min, solDebit } = await api("prepare", {
+      id: j.id,
+      payToken,
+    });
+    check();
+    const fee = j.shares?.fee || 0;
     if (
       !confirm(
-        "Send " +
+        (payToken
+          ? "Swap " +
+            units(input) +
+            " deFLOP on Jupiter for at least " +
+            price(Number(min)) +
+            ". Estimated SOL debit " +
+            solDebit / 1e9 +
+            " including rent.\n"
+          : "") +
+          "Pay " +
           price(j.amount) +
-          " on Solana mainnet to " +
+          " on Solana mainnet? Provider " +
           j.provider +
-          "? Network fees and any associated account rent are paid in SOL.",
+          " receives " +
+          price(j.amount - fee) +
+          ". Marketplace fee " +
+          price(fee) +
+          ". Your wallet pays SOL network fees and account rent.",
       )
     )
       return;
-    const { wire } = await api("prepare", { id: j.id });
-    check();
     const [tx] = await wallet().features[
       "solana:signTransaction"
     ].signTransaction({

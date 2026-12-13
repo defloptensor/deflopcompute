@@ -1,3 +1,5 @@
+import { readUtility, plan } from "./utility.mjs";
+import { treasury, split } from "./constants.mjs";
 import { get, put, list } from "@vercel/blob";
 import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
 import nacl from "tweetnacl";
@@ -117,6 +119,10 @@ function reference(j) {
 }
 async function api(p, auth) {
   const a = p.action;
+  if (a === "reserve") {
+    const { live, reserve, ready } = await readUtility(treasury);
+    return { live, reserve, ready };
+  }
   if (a === "challenge") {
     check(
       /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(p.wallet) &&
@@ -152,6 +158,53 @@ async function api(p, auth) {
     };
   }
   const w = parse(auth, "session").wallet;
+  if (a === "utility") return readUtility(w);
+  if (a === "utilityStatus") {
+    check(typeof p.sig === "string" && bs58.decode(p.sig).length === 64);
+    const status = (
+      await rpc("getSignatureStatuses", [p.sig], {
+        searchTransactionHistory: true,
+      })
+    ).value[0];
+    return {
+      state: status?.err ? "Failed" : status?.confirmationStatus || "Pending",
+    };
+  }
+  if (["stake", "exit", "withdraw", "buyback"].includes(a)) {
+    if (a === "stake") check(/^[1-9][0-9]{0,14}$/.test(p.amount));
+    if (a === "buyback") check(w === treasury, "Treasury signature required");
+    const r = await plan(w, a, p.amount);
+    return {
+      ...r,
+      permit: token({
+        type: "utility",
+        wallet: w,
+        digest: digest(Buffer.from(r.wire, "base64").subarray(65)),
+        exp: Date.now() + 85000,
+      }),
+    };
+  }
+  if (a === "utilitySubmit") {
+    const permit = parse(p.permit, "utility");
+    const b = Buffer.from(p.wire, "base64");
+    check(
+      permit.wallet === w &&
+        b[0] === 1 &&
+        digest(b.subarray(65)) === permit.digest &&
+        nacl.sign.detached.verify(
+          b.subarray(65),
+          b.subarray(1, 65),
+          bs58.decode(w),
+        ),
+      "Signed transaction differs from the reviewed transaction.",
+    );
+    const sig = await rpc("sendTransaction", p.wire, {
+      encoding: "base64",
+      preflightCommitment: "confirmed",
+      maxRetries: 4,
+    });
+    return { sig };
+  }
   if (a === "list") {
     const rows = await list({ prefix: root(w), limit: 30 });
     return {
@@ -166,7 +219,11 @@ async function api(p, auth) {
     );
     const id = (9999999999999 - Date.now()).toString() + hex(),
       pin = hex();
+    const u = await readUtility(w);
+    check(u.ready, "Fee accounts unavailable");
     const j = {
+      protocol: 1,
+      tier: u.tier,
       id,
       provider: w,
       rate: p.rate,
@@ -266,6 +323,7 @@ async function api(p, auth) {
       Number.isSafeInteger(p.cap) && amount <= p.cap && p.amount === amount,
       "Check your price and USDC limit.",
     );
+    if (j.protocol === 1) j.shares = split(amount);
     Object.assign(j, {
       n: p.n,
       op: p.op,
@@ -329,9 +387,15 @@ async function api(p, auth) {
       (await rpc("getBlockHeight", { commitment: "confirmed" })) >
         j.intent.height - 10
     ) {
-      j.intent = await prepare(j, "pay");
+      j.intent = p.payToken
+        ? await plan(w, "tokenPay", 0, j)
+        : await prepare(j, "pay");
       await commit();
     }
+    check(
+      !!p.payToken === (j.intent.action === "tokenPay"),
+      "An existing quote uses another currency. Wait for it to expire before switching.",
+    );
     return j.intent;
   }
   if (a === "submit") {
@@ -379,13 +443,14 @@ export default async function handler(req, res) {
           .replace(/https?:\/\/\S+/g, "[url]")
           .slice(0, 110),
       );
-    res
-      .status(400)
-      .json({
-        error:
-          e instanceof Invalid || e.message.startsWith("Simulation failed")
-            ? e.message
-            : "Request failed. Refresh the job before retrying.",
-      });
+    res.status(400).json({
+      error:
+        e instanceof Invalid ||
+        /^(Simulation failed|No USDC|Staking program|No active stake|Seven-day|Check token|Route too|No Jupiter|Unexpected Jupiter|Could not cover|Unsupported Jupiter|Route unavailable|Solana RPC HTTP)/.test(
+          e.message,
+        )
+          ? e.message
+          : "Request failed. Refresh the job before retrying.",
+    });
   }
 }
