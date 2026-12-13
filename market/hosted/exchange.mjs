@@ -19,6 +19,7 @@ import { prepare, rpc, hash } from "../chain.mjs";
 const site = "https://deflop-market.vercel.app";
 const hex = () => randomBytes(24).toString("hex");
 class Invalid extends Error {}
+class Conflict extends Invalid {}
 function check(x, msg = "Invalid request") {
   if (!x) throw new Invalid(msg);
 }
@@ -77,7 +78,7 @@ async function save(path, value, etag, ttlDays) {
     });
   } catch (e) {
     if (/precondition|already exists/i.test(e.message))
-      throw new Invalid("Record changed. Refresh before retrying.");
+      throw new Conflict("Record changed. Refresh before retrying.");
     throw e;
   }
 }
@@ -483,43 +484,87 @@ async function api(p, auth) {
     };
   }
   check(buyer && j.status === "Review", "Payment unavailable.");
+  // Keep quote preparation read-only. Bind the exact unsigned message to
+  // this revision of the authenticated buyer's verified job.
   if (a === "prepare") {
-    if (
-      !j.intent ||
-      (await rpc("getBlockHeight", { commitment: "confirmed" })) >
-        j.intent.height - 10
-    ) {
-      j.intent = p.payToken
-        ? await plan(w, "tokenPay", 0, j)
-        : await prepare(j, "pay");
-      await commit();
-    }
-    check(
-      !!p.payToken === (j.intent.action === "tokenPay"),
-      "An existing quote uses another currency. Wait for it to expire before switching.",
-    );
-    return j.intent;
+    check(etag, "Missing job version. Refresh before retrying.");
+    const quote = p.payToken
+      ? await plan(w, "tokenPay", 0, j)
+      : await prepare(j, "pay");
+    const message = Buffer.from(quote.wire, "base64");
+    check(message[0] === 1 && Number.isSafeInteger(quote.height));
+    return {
+      ...quote,
+      paymentPermit: token({
+        type: "job-payment",
+        id: j.id,
+        buyer: w,
+        version: etag,
+        digest: digest(message.subarray(65)),
+        height: quote.height,
+        exp: Date.now() + 120000,
+      }),
+    };
   }
   if (a === "submit") {
-    const b = Buffer.from(p.wire, "base64"),
-      intent = j.intent;
+    const b = Buffer.from(p.wire, "base64");
     check(
-      intent &&
-        b[0] === 1 &&
-        b
-          .subarray(65)
-          .equals(Buffer.from(intent.wire, "base64").subarray(65)) &&
-        nacl.sign.detached.verify(
-          b.subarray(65),
-          b.subarray(1, 65),
-          bs58.decode(w),
-        ),
-      "Payment does not match the approved job.",
+      b.length > 65 && b.length <= 1232 && b[0] === 1,
+      "Invalid payment transaction.",
     );
-    j.pending = { sig: bs58.encode(b.subarray(1, 65)), height: intent.height };
+    const msg = b.subarray(65);
+    let height;
+    if (p.paymentPermit) {
+      const permit = parse(p.paymentPermit, "job-payment");
+      check(
+        permit.id === j.id &&
+          permit.buyer === w &&
+          permit.version === etag &&
+          permit.digest === digest(msg),
+        "Payment quote does not match this job. Refresh and review it again.",
+      );
+      height = permit.height;
+    } else {
+      // Accept only exact outstanding intents issued before the upgrade.
+      check(
+        j.intent &&
+          msg.equals(Buffer.from(j.intent.wire, "base64").subarray(65)),
+        "Refresh the page to load the updated payment flow.",
+      );
+      height = j.intent.height;
+    }
+    check(
+      nacl.sign.detached.verify(msg, b.subarray(1, 65), bs58.decode(w)),
+      "Payment signature does not match the buyer.",
+    );
+    check(
+      Number.isSafeInteger(height) &&
+        (await rpc("getBlockHeight", { commitment: "confirmed" })) < height - 2,
+      "Quote expired. Review payment again.",
+    );
+    const sig = bs58.encode(b.subarray(1, 65));
+    j.pending = { sig, height };
     j.status = "Pending";
     delete j.intent;
-    await commit();
+    // Only the winner of this conditional write may broadcast.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await commit();
+        break;
+      } catch (e) {
+        if (!(e instanceof Conflict)) throw e;
+        const [current, revision] = await read(path);
+        if (current.pending?.sig === sig || current.tx?.pay === sig)
+          return pub(current);
+        check(
+          current.status === "Review" && revision === etag && attempt < 2,
+          "Payment state changed. Check the job status before retrying.",
+        );
+        await new Promise((resolve) =>
+          setTimeout(resolve, 100 * (attempt + 1)),
+        );
+      }
+    }
     await rpc("sendTransaction", p.wire, {
       encoding: "base64",
       preflightCommitment: "confirmed",

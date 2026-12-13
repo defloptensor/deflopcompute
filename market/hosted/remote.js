@@ -873,7 +873,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     });
   async function pay(j, payToken = false) {
     check();
-    const { wire, input, min, solDebit } = await api("prepare", {
+    const { wire, input, min, solDebit, paymentPermit } = await api("prepare", {
       id: j.id,
       payToken,
     });
@@ -911,7 +911,11 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     });
     check();
     render(
-      await api("submit", { id: j.id, wire: encode(tx.signedTransaction) }),
+      await api("submit", {
+        id: j.id,
+        paymentPermit,
+        wire: encode(tx.signedTransaction),
+      }),
     );
     for (let i = 0; i < 12 && job?.pending; i++) {
       await new Promise((r) => setTimeout(r, 3000));

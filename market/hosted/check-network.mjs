@@ -24,6 +24,8 @@ const db=new Map()
 export async function list({prefix}){return {blobs:[...db.keys()].filter(k=>k.startsWith(prefix)).map(pathname=>({pathname}))}}
 export async function get(path){const row=db.get(path);if(row)return {statusCode:200,stream:row.v,blob:{etag:row.etag}}}
 export async function put(path,v,opt){
+if(globalThis.rejectWrites)throw Error("precondition");
+if(globalThis.oneConflict){globalThis.oneConflict=false;throw Error("precondition")}
 const old=db.get(path); if((!opt.allowOverwrite&&old)||(opt.ifMatch&&old?.etag!==opt.ifMatch))throw Error('precondition');
 db.set(path,{v,etag:String(Number(old?.etag||0)+1)})}
 export async function del(path){db.delete(path)}
@@ -159,11 +161,14 @@ const review = await api(0, "aiComplete", body(labels, 0));
 assert(review.result.verified);
 assert(!JSON.stringify(review).includes(labels[0].label));
 await api(1, "download", { id }, true);
-let finalized = false;
+let finalized = false,
+  broadcasts = 0,
+  height = 400;
 globalThis.fetch = async (url, options) => {
   assert.equal(url, "https://rpc.invalid");
   const { method, params } = JSON.parse(options.body);
   const data = {
+    getBlockHeight: height,
     getGenesisHash: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
     getAccountInfo: { context: { slot: 1 } },
     getLatestBlockhash: {
@@ -180,19 +185,39 @@ globalThis.fetch = async (url, options) => {
     },
   };
   if (method === "sendTransaction")
-    data.sendTransaction = bs58.encode(
-      Buffer.from(params[0], "base64").subarray(1, 65),
-    );
+    (broadcasts++,
+      (data.sendTransaction = bs58.encode(
+        Buffer.from(params[0], "base64").subarray(1, 65),
+      )));
   assert(Object.hasOwn(data, method), method);
   return Response.json({ result: data[method] });
 };
-const b = Buffer.from((await api(1, "prepare", { id })).wire, "base64");
+globalThis.rejectWrites = true;
+const { wire, paymentPermit } = await api(1, "prepare", { id });
+assert.ok(paymentPermit);
+globalThis.rejectWrites = false;
+const b = Buffer.from(wire, "base64");
 b.set(nacl.sign.detached(b.subarray(65), wallets[1].secretKey), 1);
-await api(2, "submit", { id, wire: b.toString("base64") }, true);
+const pay = { id, paymentPermit, wire: b.toString("base64") };
+await api(2, "submit", pay, true);
+await api(1, "submit", { ...pay, paymentPermit: paymentPermit + "a" }, true);
 const tampered = Buffer.from(b);
 tampered[2] ^= 1;
-await api(1, "submit", { id, wire: tampered.toString("base64") }, true);
-await api(1, "submit", { id, wire: b.toString("base64") });
+await api(1, "submit", { ...pay, wire: tampered.toString("base64") }, true);
+tampered[70] ^= 1;
+tampered.set(
+  nacl.sign.detached(tampered.subarray(65), wallets[1].secretKey),
+  1,
+);
+await api(1, "submit", { ...pay, wire: tampered.toString("base64") }, true);
+height = 501;
+await api(1, "submit", pay, true);
+height = 400;
+assert.equal(broadcasts, 0);
+globalThis.oneConflict = true;
+await Promise.all([api(1, "submit", pay, null), api(1, "submit", pay, null)]);
+assert.equal(broadcasts, 1);
+await api(1, "submit", pay, true);
 assert.equal((await api(1, "status", { id })).status, "Pending");
 await api(1, "download", { id }, true);
 assert.equal((await api(0, "aiList")).earnings.paid, 0);
