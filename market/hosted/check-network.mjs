@@ -22,7 +22,10 @@ globalThis.fetch = async () => {
 const mock = `
 const db=new Map()
 export async function list({prefix}){return {blobs:[...db.keys()].filter(k=>k.startsWith(prefix)).map(pathname=>({pathname}))}}
-export async function get(path){const row=db.get(path);if(row)return {statusCode:200,stream:row.v,blob:{etag:row.etag}}}
+export async function head(path){return {etag:db.get(path).etag}}
+export async function get(path,options){
+ if(options.headers?.["Accept-Encoding"]!=="identity")throw Error("Compressed GET")
+ const row=db.get(path);if(row)return {statusCode:200,stream:row.v,blob:{etag:globalThis.weakRead?"W/"+row.etag:globalThis.stale?"changed":row.etag}}}
 export async function put(path,v,opt){
 if(globalThis.rejectWrites)throw Error("precondition");
 if(globalThis.oneConflict){globalThis.oneConflict=false;throw Error("precondition")}
@@ -199,6 +202,10 @@ globalThis.rejectWrites = false;
 const b = Buffer.from(wire, "base64");
 b.set(nacl.sign.detached(b.subarray(65), wallets[1].secretKey), 1);
 const pay = { id, paymentPermit, wire: b.toString("base64") };
+globalThis.stale = true;
+assert.match((await api(1, "submit", pay, true)).error, /JOB_VERSION/);
+globalThis.stale = false;
+globalThis.weakRead = true;
 await api(2, "submit", pay, true);
 await api(1, "submit", { ...pay, paymentPermit: paymentPermit + "a" }, true);
 const tampered = Buffer.from(b);
@@ -209,13 +216,72 @@ tampered.set(
   nacl.sign.detached(tampered.subarray(65), wallets[1].secretKey),
   1,
 );
-await api(1, "submit", { ...pay, wire: tampered.toString("base64") }, true);
+assert.match(
+  (await api(1, "submit", { ...pay, wire: tampered.toString("base64") }, true))
+    .error,
+  /MESSAGE_DIGEST/,
+);
+const {
+  VersionedTransaction,
+  TransactionMessage,
+  ComputeBudgetProgram: budget,
+  PublicKey,
+} = await import("@solana/web3.js");
+function walletEdit(edit) {
+  const decoded = TransactionMessage.decompile(
+    VersionedTransaction.deserialize(b).message,
+  );
+  decoded.instructions.unshift(
+    budget.setComputeUnitLimit({ units: 200000 }),
+    budget.setComputeUnitPrice({ microLamports: 5000 }),
+  );
+  edit?.(decoded);
+  const tx = new VersionedTransaction(decoded.compileToV0Message());
+  tx.sign([
+    { publicKey: new PublicKey(addr(1)), secretKey: wallets[1].secretKey },
+  ]);
+  return { ...pay, wire: Buffer.from(tx.serialize()).toString("base64") };
+}
+for (const [edit, reason] of [
+  [(m) => (m.recentBlockhash = addr(2)), /BLOCKHASH/],
+  [
+    (m) =>
+      (m.instructions[1] = budget.setComputeUnitPrice({
+        microLamports: 500001,
+      })),
+    /PRIORITY_FEE/,
+  ],
+  [(m) => m.instructions.push(m.instructions[0]), /MESSAGE_DIGEST/],
+  [(m) => m.instructions.push(m.instructions[3]), /MESSAGE_DIGEST/],
+  [(m) => (m.instructions[3].data[1] ^= 1), /MESSAGE_DIGEST/],
+  [
+    (m) => (m.instructions[3].keys[2].pubkey = new PublicKey(addr(2))),
+    /MESSAGE_DIGEST/,
+  ],
+  [(m) => (m.instructions.at(-1).data[1] ^= 1), /MESSAGE_DIGEST/],
+])
+  assert.match((await api(1, "submit", walletEdit(edit), true)).error, reason);
+const adjusted = walletEdit();
+assert.notEqual(adjusted.wire, pay.wire);
 height = 501;
-await api(1, "submit", pay, true);
+for (const candidate of [
+  pay,
+  adjusted,
+  walletEdit((m) => m.instructions.splice(0, 2)),
+  walletEdit((m) => m.instructions.splice(0, 1)),
+]) {
+  assert.match(
+    (await api(1, "submit", candidate, true)).error,
+    /Quote expired/,
+  );
+}
 height = 400;
 assert.equal(broadcasts, 0);
 globalThis.oneConflict = true;
-await Promise.all([api(1, "submit", pay, null), api(1, "submit", pay, null)]);
+await Promise.all([
+  api(1, "submit", adjusted, null),
+  api(1, "submit", adjusted, null),
+]);
 assert.equal(broadcasts, 1);
 await api(1, "submit", pay, true);
 assert.equal((await api(1, "status", { id })).status, "Pending");

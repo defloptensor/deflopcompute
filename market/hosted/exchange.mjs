@@ -1,3 +1,4 @@
+import { paymentShape } from "./payment-message.mjs";
 import {
   aiIndex,
   aiRoot,
@@ -11,7 +12,7 @@ import {
 } from "./network.mjs";
 import { readUtility, plan } from "./utility.mjs";
 import { treasury, split } from "./constants.mjs";
-import { get, put, list } from "@vercel/blob";
+import { get, put, list, head } from "@vercel/blob";
 import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
 import nacl from "tweetnacl";
 import bs58 from "bs58";
@@ -62,12 +63,29 @@ const opts = {
   contentType: "application/json",
 };
 async function read(path) {
-  const r = await get(path, { access: "private", useCache: false });
+  // Compressed GET responses can carry a weak ETag that Blob rejects for If-Match.
+  const r = await get(path, {
+    access: "private",
+    useCache: false,
+    headers: { "Accept-Encoding": "identity" },
+  });
   check(
     r?.statusCode === 200,
     "Record unavailable. Check the invitation or refresh.",
   );
-  return [await new Response(r.stream).json(), r.blob.etag];
+  const value = await new Response(r.stream).json();
+  let revision = r.blob.etag;
+  if (revision?.startsWith("W/")) {
+    const current = await head(path);
+    check(
+      current.etag &&
+        !current.etag.startsWith("W/") &&
+        revision === "W/" + current.etag,
+      "Job changed while loading. Refresh to review its latest state.",
+    );
+    revision = current.etag;
+  }
+  return [value, revision];
 }
 async function save(path, value, etag, ttlDays) {
   try {
@@ -501,6 +519,7 @@ async function api(p, auth) {
         buyer: w,
         version: etag,
         digest: digest(message.subarray(65)),
+        direct: p.payToken ? undefined : paymentShape(message.subarray(65)),
         height: quote.height,
         exp: Date.now() + 120000,
       }),
@@ -517,12 +536,51 @@ async function api(p, auth) {
     if (p.paymentPermit) {
       const permit = parse(p.paymentPermit, "job-payment");
       check(
-        permit.id === j.id &&
-          permit.buyer === w &&
-          permit.version === etag &&
-          permit.digest === digest(msg),
-        "Payment quote does not match this job. Refresh and review it again.",
+        permit.id === j.id && permit.buyer === w,
+        "This quote belongs to another job or wallet. Reopen the job.",
       );
+      check(
+        permit.version === etag,
+        "Job revision changed after approval. Nothing submitted by this request. Refresh the job. [JOB_VERSION]",
+      );
+      if (permit.digest !== digest(msg)) {
+        const original = permit.direct;
+        let signed;
+        if (original) {
+          try {
+            signed = paymentShape(msg);
+          } catch {}
+        }
+        check(
+          original && signed,
+          "Unsupported wallet message. Request a fresh quote. [MESSAGE_DIGEST]",
+        );
+        const sameBlock = original.blockhash === signed.blockhash;
+        const samePayment = original.core === signed.core;
+        console.info(
+          "payment-diff",
+          JSON.stringify({
+            job: j.id.slice(-8),
+            sameBlock,
+            samePayment,
+            quoted: [original.limit, original.price],
+            returned: [signed.limit, signed.price],
+            maxPriorityLamports: signed.fee,
+          }),
+        );
+        check(
+          samePayment,
+          "Payment instructions or accounts changed. Nothing submitted. [MESSAGE_DIGEST]",
+        );
+        check(
+          sameBlock,
+          "Wallet changed the blockhash. Review a fresh quote. [BLOCKHASH]",
+        );
+        check(
+          BigInt(signed.fee) <= 100000n,
+          "Choose a lower priority fee and review again. [PRIORITY_FEE]",
+        );
+      }
       height = permit.height;
     } else {
       // Accept only exact outstanding intents issued before the upgrade.
