@@ -49,3 +49,4 @@ IDEA.md
 *.pem
 *.seed
 *-keypair.json
+/market/staking/target/
