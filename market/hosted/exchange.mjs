@@ -532,7 +532,8 @@ async function api(p, auth) {
       "Invalid payment transaction.",
     );
     const msg = b.subarray(65);
-    let height;
+    let height,
+      recheck = false;
     if (p.paymentPermit) {
       const permit = parse(p.paymentPermit, "job-payment");
       check(
@@ -555,6 +556,7 @@ async function api(p, auth) {
           original && signed,
           "Unsupported wallet message. Request a fresh quote. [MESSAGE_DIGEST]",
         );
+        recheck = true;
         const sameBlock = original.blockhash === signed.blockhash;
         const samePayment = original.core === signed.core;
         console.info(
@@ -565,6 +567,8 @@ async function api(p, auth) {
             samePayment,
             quoted: [original.limit, original.price],
             returned: [signed.limit, signed.price],
+            assertions: signed.assertions,
+            programs: signed.programs,
             maxPriorityLamports: signed.fee,
           }),
         );
@@ -600,6 +604,25 @@ async function api(p, auth) {
         (await rpc("getBlockHeight", { commitment: "confirmed" })) < height - 2,
       "Quote expired. Review payment again.",
     );
+    if (recheck) {
+      // Simulate the wallet's exact message without releasing a usable signature
+      // to the RPC before the conditional write.
+      const unsigned = Buffer.from(b);
+      unsigned.fill(0, 1, 65);
+      const sim = await rpc(
+        "simulateTransaction",
+        unsigned.toString("base64"),
+        {
+          encoding: "base64",
+          commitment: "confirmed",
+          sigVerify: false,
+        },
+      );
+      check(
+        sim?.value?.err === null,
+        "Wallet-adjusted payment failed simulation. Nothing submitted. Refresh the quote. [PAYMENT_SIMULATION]",
+      );
+    }
     const sig = bs58.encode(b.subarray(1, 65));
     j.pending = { sig, height };
     j.status = "Pending";

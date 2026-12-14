@@ -2,6 +2,9 @@ import { VersionedMessage, ComputeBudgetProgram } from "@solana/web3.js";
 import { createHash } from "node:crypto";
 
 const budget = ComputeBudgetProgram.programId.toBase58();
+// Jac0xb/lighthouse programs/lighthouse/src/instruction.rs.
+// Never allow MemoryWrite/MemoryClose or arbitrary extra accounts.
+const lighthouse = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 // Only for direct USDC quotes. Resolve account indices before comparing
 // instructions so wallet recompilation cannot change account privileges.
 export function paymentShape(bytes) {
@@ -24,15 +27,33 @@ export function paymentShape(bytes) {
     if (!keys[i]) throw Error();
     return keys[i];
   };
+  const assertions = [];
   const accounts = keys
     .map((k, i) => [k, m.isAccountWritable(i)])
-    .filter(([k, w]) => k !== budget || w)
+    .filter(([k, w]) => (k !== budget && k !== lighthouse) || w)
     .sort();
   let limit, price;
   const calls = [];
   for (const ix of m.compiledInstructions) {
     const pid = key(ix.programIdIndex),
       data = Buffer.from(ix.data);
+    if (pid === lighthouse) {
+      const tag = data[0],
+        indexes = ix.accountKeyIndexes;
+      if (
+        m.isAccountWritable(ix.programIdIndex) ||
+        data.length < 3 ||
+        !(tag === 15
+          ? indexes.length === 0
+          : [5, 6, 9, 10].includes(tag) &&
+            indexes.length === 1 &&
+            key(indexes[0]) !== budget &&
+            key(indexes[0]) !== lighthouse)
+      )
+        throw Error();
+      assertions.push(tag);
+      continue;
+    }
     if (pid !== budget) {
       calls.push([pid, ix.accountKeyIndexes.map(key), data.toString("hex")]);
       continue;
@@ -49,6 +70,8 @@ export function paymentShape(bytes) {
   if (!units || units > 1400000) throw Error();
   const fee = ((price ?? 0n) * BigInt(units) + 999999n) / 1000000n;
   return {
+    assertions,
+    programs: calls.map(([id]) => id.slice(0, 8)),
     blockhash: m.recentBlockhash,
     core: createHash("sha256")
       .update(JSON.stringify([keys[0], accounts, calls]))

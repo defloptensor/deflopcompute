@@ -170,6 +170,13 @@ let finalized = false,
 globalThis.fetch = async (url, options) => {
   assert.equal(url, "https://rpc.invalid");
   const { method, params } = JSON.parse(options.body);
+  if (method === "simulateTransaction") {
+    assert(
+      Buffer.from(params[0], "base64").subarray(1, 65).equals(Buffer.alloc(64)),
+    );
+    if (globalThis.failSim)
+      return Response.json({ result: { value: { err: "assertion failed" } } });
+  }
   const data = {
     getBlockHeight: height,
     getGenesisHash: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
@@ -261,7 +268,48 @@ for (const [edit, reason] of [
   [(m) => (m.instructions.at(-1).data[1] ^= 1), /MESSAGE_DIGEST/],
 ])
   assert.match((await api(1, "submit", walletEdit(edit), true)).error, reason);
-const adjusted = walletEdit();
+const guard = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+function phantom(m) {
+  m.instructions[1] = budget.setComputeUnitPrice({ microLamports: 375000 });
+  m.instructions.push(
+    {
+      programId: guard,
+      keys: [],
+      data: Buffer.from("0f00001ea3b01c0000000005", "hex"),
+    },
+    {
+      programId: guard,
+      keys: [m.instructions[3].keys[0]],
+      data: Buffer.from("090002000000000000000000", "hex"),
+    },
+  );
+}
+for (const change of [
+  (m) => (m.instructions.at(-1).data[0] = 0),
+  (m) => (m.instructions.at(-1).data[0] = 1),
+  (m) => (m.instructions.at(-1).programId = new PublicKey(addr(2))),
+  (m) => m.instructions.at(-1).keys.push(m.instructions[3].keys[1]),
+  (m) => (m.instructions[3].data[1] ^= 1),
+  (m) => (m.instructions[3].keys[2].pubkey = new PublicKey(addr(2))),
+  (m) =>
+    (m.instructions.at(-1).keys = [
+      { pubkey: new PublicKey(addr(2)), isWritable: false, isSigner: false },
+    ]),
+]) {
+  const attempt = walletEdit((m) => {
+    phantom(m);
+    change(m);
+  });
+  assert.match((await api(1, "submit", attempt, true)).error, /MESSAGE_DIGEST/);
+}
+const adjusted = walletEdit(phantom);
+globalThis.failSim = true;
+assert.match(
+  (await api(1, "submit", adjusted, true)).error,
+  /PAYMENT_SIMULATION/,
+);
+assert.equal((await api(1, "status", { id })).status, "Review");
+globalThis.failSim = false;
 assert.notEqual(adjusted.wire, pay.wire);
 height = 501;
 for (const candidate of [
