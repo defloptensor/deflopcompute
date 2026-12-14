@@ -1,3 +1,4 @@
+import {disclosure,inspect} from './proofs.mjs';
 import { paymentShape } from "./payment-message.mjs";
 import {
   aiIndex,
@@ -160,6 +161,21 @@ function reference(j) {
 }
 async function api(p, auth) {
   const a = p.action;
+  if(a==="proofs"){
+    const signer=bs58.encode(nacl.sign.keyPair.fromSeed(hash("receipt/"+secret())).publicKey);
+    const prefix="v1/public-proofs/";
+    if(p.id){
+      check(typeof p.id==="string"&&/^\d{13}[a-f0-9]{48}$/.test(p.id));
+      return {signer,records:[(await read(prefix+p.id+".json"))[0]]};
+    }
+    check(!p.cursor || (typeof p.cursor==="string" && p.cursor.length<2048));
+    const page=await list({prefix,limit:16,cursor:p.cursor||undefined});
+    const records=await Promise.all(page.blobs.map(async b=>{
+      check(b.pathname.startsWith(prefix));
+      return (await read(b.pathname))[0];
+    }));
+    return {signer,records,cursor:page.hasMore?page.cursor:null};
+  }
   if (a === "network") {
     const [available, stats] = await Promise.all([offers(), totals()]);
     return { offers: available, stats };
@@ -370,6 +386,20 @@ async function api(p, auth) {
     return commit();
   }
   check(host || buyer, "Access denied");
+  if(a==="publishProof"){
+    check(j.status==="Paid"&&j.tx?.pay&&j.receipt&&j.provider!==j.buyer,"Only finalized jobs qualify.");
+    const role=buyer?"buyer":"provider";
+    if(!j.consent?.[role]){
+      j.consent={...j.consent,[role]:true};
+      await save(path,j,etag);
+    }
+    if(!j.consent.buyer||!j.consent.provider)return {waiting:true};
+    const publicReceipt=receipt(disclosure(j));
+    inspect(publicReceipt,bs58.encode(nacl.sign.keyPair.fromSeed(hash("receipt/"+secret())).publicKey));
+    try {await save("v1/public-proofs/"+j.id+".json",publicReceipt)}
+    catch(e){if(!(e instanceof Conflict))throw e;}
+    return {published:true};
+  }
   if (a === "aiComplete") {
     check(
       ai && host && j.status === "Requested" && Date.now() < j.expires,
@@ -489,6 +519,7 @@ async function api(p, auth) {
     check(Number.isSafeInteger(p.us) && p.us >= 0);
     const sha256 = digest(b);
     j.result = { sha256, us: p.us, maxError };
+    j.verifiedAt = Date.now();
     j.status = "Review";
     j.receipt = receipt(j);
     await save("v1/results/" + j.id + "/" + sha256 + ".json", p.output);

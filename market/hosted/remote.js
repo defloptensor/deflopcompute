@@ -543,6 +543,16 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       box.append(a);
     }
     if (j.pending) button("Check confirmation", () => sync(j.id));
+    if(j.status==="Paid"&&j.tx?.pay&&j.receipt){
+      const agreed=j.consent?.[host?"provider":"buyer"];
+      line("Optional public receipt · Both parties must agree. The Solana transaction reveals wallet addresses.");
+      button(agreed?"Check publication":"Share public proof",async()=>{
+        if(!agreed&&!confirm("Permanently consent to publishing the job ID, workload type and dimensions, timing, result hash, verification metrics, price and transaction link once both parties agree? Wallets can be identified from the payment."))return;
+        const r=await api("publishProof",{id:j.id});
+        if(r.waiting)return line("Consent saved. Awaiting the other party.");
+        const a=document.createElement("a");a.href="/proofs.html#"+j.id;a.textContent="View published receipt";box.append(a);
+      });
+    }
     if (ai && j.status === "Paid") network();
     if (ai && !host && j.status === "Paid")
       button("View verified predictions", () => results(j));

@@ -254,7 +254,11 @@ js = js
       "($1)",
     ),
   );
+html=html.replace('<a href="#jobs">Job explorer','<a href="/proofs.html">Proof of Compute</a><a href="#jobs">Job explorer').replace('<h1>Job explorer</h1>','<h1>Job explorer</h1><p><a href="/proofs.html">Open public Proof of Compute Explorer</a></p>');
 fs.writeFileSync(outdir + "index.html", html);
+fs.cpSync("hosted/proofs",outdir+"proofs",{recursive:true});
+copy("hosted/proofs.html","proofs.html");
+await build({entryPoints:["hosted/explorer.js"],bundle:true,format:"esm",outfile:outdir+"explorer.js",minify:true});
 await build({
   stdin: { contents: js, resolveDir: process.cwd() },
   bundle: true,
