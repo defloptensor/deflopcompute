@@ -1,3 +1,4 @@
+import {setupSwarm} from "./swarm.js";
 import {setupPilot} from "./autopilot.js";
 import { treasury, split } from "./constants.mjs";
 import bs58 from "bs58";
@@ -23,6 +24,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     job = null,
     busy = false;
   function clear() {
+    swarm.reset();
     resetPilot();
     resetStake();
     resetImage();
@@ -320,7 +322,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     show("");
     $("remoteJobs").scrollIntoView();
   }
-  async function results(j) {
+  async function verifiedOutput(j) {
     const { output } = await api("download", { id: j.id });
     const raw = JSON.stringify(output);
     if (
@@ -333,6 +335,10 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     )
       throw Error("Predictions do not match the provider receipt.");
     check();
+    return output;
+  }
+  async function results(j) {
+    const output = await verifiedOutput(j);
     if (job?.id !== j.id) return;
     const list = document.createElement("ol");
     list.id = "aiResult";
@@ -614,6 +620,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     if (account()?.address !== w.address) throw Error("Wallet changed.");
     owner = w.address;
     session = r.session;
+    swarm.restore();
     $("loginInfo").textContent = "Signed in · " + owner;
     $("login").textContent = "Renew session";
     $("aiLoginJump").hidden = true;
@@ -925,6 +932,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  const swarm=setupSwarm({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath,verifiedOutput});
   const resetPilot=setupPilot({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath});
   network();
   return clear;

@@ -342,6 +342,7 @@ async function api(p, auth) {
     );
     check(p.amount === j.amount, "Price changed. Refresh the provider list.");
     j.inputHash = digest(parseImage(p.image, check));
+    j.requestedAt = Date.now();
     j.imagePath = "v1/ai/images/" + hex() + ".json";
     await save(j.imagePath, p.image, null, 1);
     Object.assign(j, {
@@ -376,6 +377,7 @@ async function api(p, auth) {
     );
     const [image] = await read(j.imagePath);
     await classifyResult(j, p, image, check, digest);
+    j.verifiedAt = Date.now();
     j.status = "Review";
     delete j.imagePath;
     j.receipt = receipt(j);

@@ -358,3 +358,9 @@ assert.equal(requests.filter((r) => r.error).length, 1);
 console.log(
   "AI classification, authentication, privacy, state and settlement checks passed using mocked RPC & Blob",
 );
+
+if (process.argv.includes("--swarm")) {
+  await (
+    await import("./check-swarm.mjs")
+  ).testSwarm({ api, addr, sign, handler, wallets });
+}

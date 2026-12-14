@@ -27,6 +27,16 @@ A 0.01 USDC payment sends 0.0095 to the provider and 0.00025 each to the treasur
 
 From `market/`, run `node hosted/check-network.mjs` to test the production handler with synthetic inputs, ephemeral signing keys, in-memory storage and simulated Solana responses. Model attribution is in [model notices](market/hosted/model-notices.txt).
 
+## Compute Swarm
+
+Open **Compute Swarm** and choose 2–8 non-sensitive images. The free baseline runs the 224 × 224 crops sequentially in this browser. Sign in and select **Find providers** to review one offer per image, sorted by price and limited to distinct provider wallets. The batch limit covers job prices only. Each provider can see and keep its crop.
+
+**Dispatch batch** requests all slots concurrently. Providers run and sign independently. Requests can expire, and a competing reservation can take a slot. Review each verified job separately before paying. The service compares all five predictions to MobileNet on CPU. After payment the browser checks each downloaded output hash and provider signature. Exported JSON preserves the input order and labels incomplete batches. This browser saves the most recent batch’s assignments and input hashes per wallet without saving the photos. Earlier jobs remain in Remote jobs.
+
+Swarm timing spans the earliest server request to the last successful model check, including provider waits. The local baseline includes model startup. Their ratio describes this batch only. Separate wallets do not establish physical GPU independence.
+
+Run `node hosted/build.mjs && node hosted/check-network.mjs --swarm` from `market/` with Chrome installed. The integration test uses two browser workers, temporary keys, in-memory storage and simulated Solana settlement.
+
 ## Try a free job
 
 You can complete this walkthrough without a wallet.

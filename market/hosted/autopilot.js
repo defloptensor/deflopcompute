@@ -31,7 +31,7 @@ export function available(p, h, spent) {
     p.day - h.filter((x) => x.day === day).reduce((a, x) => a + x.amount, 0),
   );
 }
-async function crop(file) {
+export async function crop(file) {
   if (
     !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
     file.size > 1e7

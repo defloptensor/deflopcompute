@@ -1,0 +1,134 @@
+<style>
+  #swarm {
+    scroll-margin-top: 85px;
+  }
+  #sw {
+    overflow-wrap: anywhere;
+  }
+  #sw .swGrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+    gap: 14px;
+    margin: 18px 0;
+  }
+  #sw label,
+  #sw small {
+    display: block;
+    color: #aaaeb5;
+    font-size: 13px;
+  }
+  #sw input {
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 6px;
+    min-width: 0;
+  }
+  #sw .swActions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  #sw button {
+    width: auto;
+    margin: 0;
+  }
+  #sw button:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
+  }
+  #sw .swLane {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 15px 0;
+    border-top: 1px solid #34373c;
+  }
+  #sw .swLane img {
+    width: 52px;
+    border-radius: 5px;
+  }
+  #sw .swLane div {
+    flex: 1;
+    min-width: 145px;
+  }
+  #sw .swLane small {
+    margin-top: 5px;
+  }
+  #swMessage {
+    color: var(--hot);
+    margin: 14px 0;
+  }
+  #swStats {
+    font:
+      14px Jet,
+      monospace;
+    border-block: 1px solid #393b41;
+    padding: 16px 0;
+    line-height: 1.65;
+  }
+  #swStats b {
+    font:
+      20px Jet,
+      monospace;
+    display: block;
+    margin: 4px 0;
+  }
+  #sw input::file-selector-button {
+    cursor: pointer;
+  }
+</style>
+<h2 id="swarm">Compute Swarm</h2>
+<div class="panel pad" id="sw">
+  <strong>One batch, multiple GPUs</strong>
+  <p>
+    Classify 2–8 images with MobileNet. Each image goes to a different provider
+    wallet. Compare the batch with a sequential run on this browser’s GPU.
+  </p>
+  <div class="swGrid">
+    <label
+      >Images · up to 10 MB each<input
+        id="swFiles"
+        type="file"
+        multiple
+        accept="image/jpeg,image/png,image/webp"
+    /></label>
+    <label
+      >Batch limit · USDC<input
+        id="swCap"
+        type="number"
+        value="0.10"
+        min="0.002"
+        max="80"
+        step="0.000001"
+    /></label>
+  </div>
+  <div class="swActions">
+    <button id="swLocal">Benchmark one GPU</button
+    ><button id="swLogin">Sign in</button
+    ><button id="swPlan">Find providers</button
+    ><button class="green" id="swSend" disabled>Dispatch batch</button>
+  </div>
+  <p id="swMessage" role="status"></p>
+  <small
+    >Only send non-sensitive photos. The service and assigned provider can see
+    the 224 × 224 crop and may retain copies. Each job needs separate wallet
+    approval to pay and unlock predictions. Network fees and rent are
+    extra.</small
+  >
+  <div id="swStats" class="swGrid"></div>
+  <div id="swRows"></div>
+  <div class="swActions">
+    <button id="swSync">Refresh results</button
+    ><button id="swExport">Export batch</button
+    ><button id="swClear">New batch</button>
+  </div>
+  <p>
+    <small
+      >Swarm time runs from the first accepted request to the last model check,
+      including provider wait time. The browser baseline includes model startup.
+      Wallets identify providers but cannot establish unique physical GPUs. Keep
+      this tab open or sign back in on this browser to resume.</small
+    >
+  </p>
+</div>
