@@ -159,7 +159,8 @@ function reference(j) {
   }
   return mul(y, x);
 }
-async function api(p, auth) {
+import {hosting} from "./hosting.mjs";
+async function api(p, auth, delegated) {
   const a = p.action;
   if(a==="proofs"){
     const signer=bs58.encode(nacl.sign.keyPair.fromSeed(hash("receipt/"+secret())).publicKey);
@@ -218,7 +219,8 @@ async function api(p, auth) {
       }),
     };
   }
-  const w = parse(auth, "session").wallet;
+  if(["modelManage","modelPredict","modelResult"].includes(a))return hosting(p,auth,{check,parse,read,save,offers,sign,hex,slot,digest,parseImage,run:(request,w,id)=>api(request,null,{w,id})})
+  const w = delegated?.w ?? parse(auth, "session").wallet;
   if (a === "utility") return readUtility(w);
   if (a === "utilityStatus") {
     check(typeof p.sig === "string" && bs58.decode(p.sig).length === 64);
@@ -358,6 +360,7 @@ async function api(p, auth) {
     );
     check(p.amount === j.amount, "Price changed. Refresh the provider list.");
     j.inputHash = digest(parseImage(p.image, check));
+    if(delegated)j.endpoint=delegated.id;
     j.requestedAt = Date.now();
     j.imagePath = "v1/ai/images/" + hex() + ".json";
     await save(j.imagePath, p.image, null, 1);
@@ -695,6 +698,11 @@ export default async function handler(req, res) {
       req.method === "POST" &&
         req.headers["content-type"] === "application/json",
     );
+    const model=req.query?.model
+    if(model!==undefined){
+      check(["predict","result"].includes(req.body.action),"Use predict or result.")
+      return res.json(await api({...req.body,endpoint:model,action:req.body.action==="predict"?"modelPredict":"modelResult"},req.headers.authorization?.slice(7)))
+    }
     res.json(await api(req.body, req.headers.authorization?.slice(7)));
   } catch (e) {
     if (!(e instanceof Invalid))

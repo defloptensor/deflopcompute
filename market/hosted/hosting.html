@@ -1,0 +1,179 @@
+<style>
+  #hosting {
+    scroll-margin-top: 90px;
+  }
+  #modelDesk {
+    overflow-wrap: anywhere;
+    display: grid;
+    gap: 18px;
+  }
+  #modelDesk .modelRow {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  #modelDesk button {
+    width: auto;
+    margin: 0;
+  }
+  #modelDesk label {
+    flex: 1;
+    min-width: min(210px, 100%);
+  }
+  #modelDesk input,
+  #modelDesk select {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  #modelDesk pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: #0a0d11;
+    padding: 16px;
+    color: #dededc;
+    line-height: 1.7;
+    border: 1px solid #30343b;
+    border-radius: 8px;
+  }
+  #modelDesk small {
+    color: #a7adb5;
+    display: block;
+  }
+  #modelDesk h3,
+  #modelDesk p {
+    margin: 0;
+  }
+  #modelDesk .modelBadge {
+    font: 12px monospace;
+    letter-spacing: 0.1em;
+    color: #ff713c;
+  }
+  #modelDesk [hidden] {
+    display: none !important;
+  }
+  #modelDesk button:disabled {
+    opacity: 0.45;
+  }
+  #modelDesk img {
+    border-radius: 6px;
+    width: 100px;
+    height: 100px;
+  }
+</style>
+<h2 id="hosting">Model Hosting</h2>
+<div class="panel pad" id="modelDesk">
+  <div class="modelBadge">MOBILENET / IMAGE CLASSIFICATION</div>
+  <h3>One endpoint for your app</h3>
+  <p>
+    Send an image to an available GPU provider. The provider signs its
+    predictions and deFLOP checks them against a CPU reference. Approve payment
+    in your wallet to release the results.
+  </p>
+  <div class="modelRow">
+    <label
+      >Maximum USDC per image<input
+        type="number"
+        id="mhCap"
+        min="0.001"
+        max="10"
+        step="0.001"
+        value="0.01"
+    /></label>
+    <label
+      >Provider<select id="mhProvider">
+        <option value="">Lowest available price</option>
+      </select></label
+    ><button id="mhRefresh">Refresh offers</button>
+  </div>
+  <small id="mhAvailability">Check availability before sending a job.</small>
+  <div class="modelRow">
+    <button id="mhLogin">Sign in with Solana</button
+    ><button class="green" id="mhCreate">Create endpoint</button
+    ><button id="mhLoad">My endpoint</button
+    ><button id="mhRotate" hidden>Update & rotate key</button
+    ><button id="mhDisable" hidden>Revoke key</button>
+  </div>
+  <small
+    >One endpoint per wallet. Keys last 30 days or 100 requests, with one
+    outstanding job at a time. Keys cannot authorize payments. Price or provider
+    changes require a new key.</small
+  >
+  <div role="status" id="mhMessage"></div>
+  <div hidden id="mhDetail">
+    <strong id="mhState"></strong>
+    <pre id="mhUrl"></pre>
+    <div id="mhSecret" hidden>
+      <label
+        >Copy this key now. Store it only on your server.<input
+          id="mhKey"
+          readonly
+          type="password"
+          autocomplete="off"
+      /></label>
+      <div class="modelRow">
+        <button id="mhCopy">Copy key</button
+        ><button id="mhClear">Clear key</button>
+      </div>
+    </div>
+    <div class="modelRow">
+      <button id="mhJob" hidden>Open latest job</button
+      ><button id="mhExample">Copy API example</button>
+    </div>
+  </div>
+  <details>
+    <summary>Host MobileNet on your GPU</summary>
+    <p>
+      Stay online for up to 5 jobs or 30 minutes. Each slot is public and can
+      also match ordinary Compute Network buyers. You approve and sign each
+      result. The next slot opens only after payment. Buyers can decline
+      payment.
+    </p>
+    <label
+      >USDC per image<input
+        type="number"
+        id="mhRate"
+        min="0.001"
+        max="10"
+        value="0.01"
+        step="0.001"
+    /></label>
+    <div class="modelRow">
+      <button id="mhStart">Start hosting</button
+      ><button id="mhStop" disabled>Stop relisting</button
+      ><button id="mhWork" hidden>Open provider job</button>
+    </div>
+    <p id="mhWatch" role="status"></p>
+    <small
+      >Stopping leaves the current slot intact. Cancel open slots under Remote
+      jobs.</small
+    >
+  </details>
+  <details>
+    <summary>Developer quickstart</summary>
+    <p>
+      Set DEFLOP_KEY in your server environment. Send a 224 × 224 JPEG up to 120
+      KB. The service and selected provider receive the image. Reuse a request
+      ID only for retries of the same image.
+    </p>
+    <pre id="mhCode"></pre>
+    <small
+      >Poll with the returned job ID. At Review, open the job in deFLOP to
+      approve payment. Paid returns predictions, receipt and transaction.
+      Providers must accept and sign each task. Availability is not
+      guaranteed.</small
+    >
+  </details>
+  <details>
+    <summary>Test MobileNet locally</summary>
+    <p>
+      Run a free preview on your browser GPU. Your image stays on this device.
+    </p>
+    <input id="mhFile" type="file" accept="image/jpeg,image/png,image/webp" />
+    <div class="modelRow">
+      <img id="mhPreview" alt="Image crop" hidden />
+      <div id="mhLabels" role="status"></div>
+    </div>
+  </details>
+</div>

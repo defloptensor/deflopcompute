@@ -1,3 +1,4 @@
+import {setupHosting} from "./hosting.js";
 import {setupSwarm} from "./swarm.js";
 import {setupPilot} from "./autopilot.js";
 import { treasury, split } from "./constants.mjs";
@@ -24,6 +25,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     job = null,
     busy = false;
   function clear() {
+    resetHosting();
     swarm.reset();
     resetPilot();
     resetStake();
@@ -630,6 +632,8 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     if (account()?.address !== w.address) throw Error("Wallet changed.");
     owner = w.address;
     session = r.session;
+    resetHosting();
+    $("mhLogin").hidden=true;
     swarm.restore();
     $("loginInfo").textContent = "Signed in · " + owner;
     $("login").textContent = "Renew session";
@@ -942,6 +946,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  const resetHosting=setupHosting({api,check,user:()=>owner,openJob});
   const swarm=setupSwarm({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath,verifiedOutput});
   const resetPilot=setupPilot({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath});
   network();

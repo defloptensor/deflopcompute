@@ -125,7 +125,26 @@ const image = "data:image/jpeg;base64," + buf.toString("base64");
 await api(0, "aiRequest", { id, image, amount }, true);
 await api(1, "aiRequest", { id, image, amount: 1 }, true);
 await api(1, "aiRequest", { id, image: "invalid", amount }, true);
-const j = await api(1, "aiRequest", { id, image, amount });
+let endpoint
+if(process.argv.includes("--hosting")){
+ const deploy=await api(1,"modelManage",{command:"create",cap:amount-1})
+ endpoint=deploy.endpoint
+ sessions[3]=deploy.key
+ const payload={endpoint,requestId:"request_001",image}
+ await api(3,"modelPredict",payload,true)
+ await api(3,"aiList",{},true)
+ const settings=await api(1,"modelManage",{command:"rotate",cap:amount,provider:addr(0)})
+ await api(3,"modelPredict",payload,true)
+ sessions[3]=settings.key
+ await api(3,"modelPredict",{...payload,image:"invalid"},true)
+ const a=await api(3,"modelPredict",payload)
+ assert.equal(a.job,id)
+ assert.equal((await api(3,"modelPredict",payload)).job,id)
+ await api(3,"modelPredict",{...payload,requestId:"request_002"},true)
+ assert(!a.image&&!a.buyer&&!a.predictions)
+ await api(3,"modelResult",{endpoint,job:"0".repeat(61)},true)
+}
+const j = process.argv.includes("--hosting")?await api(1,"status",{id}):await api(1, "aiRequest", { id, image, amount });
 assert(!j.image && !j.imagePath);
 await api(2, "aiRequest", { id, image, amount }, true);
 await api(2, "status", { id }, true);
@@ -162,6 +181,7 @@ await api(
 );
 const review = await api(0, "aiComplete", body(labels, 0));
 assert(review.result.verified);
+if(endpoint)assert(!(await api(3,"modelResult",{endpoint,job:id})).predictions);
 assert(!JSON.stringify(review).includes(labels[0].label));
 await api(1, "download", { id }, true);
 let finalized = false,
@@ -340,6 +360,14 @@ assert.equal((await api(1, "status", { id })).status, "Paid");
 assert.equal((await api(0, "status", { id })).status, "Paid");
 await api(2, "download", { id }, true);
 assert.deepEqual((await api(1, "download", { id })).output, labels);
+if(endpoint){
+ const result=await api(3,"modelResult",{endpoint,job:id})
+ assert.deepEqual(result.predictions,labels)
+ assert(result.receipt&&result.transaction)
+ await api(1,"modelManage",{command:"disable"})
+ await api(3,"modelResult",{endpoint,job:id},true)
+ console.log("Hosting key scope, cap, replay, verification, paid result and revocation passed")
+}
 assert.deepEqual((await api(-1, "network")).stats, {
   gross: 10000,
   paid: 1,
@@ -359,7 +387,7 @@ console.log(
   "AI classification, authentication, privacy, state and settlement checks passed using mocked RPC & Blob",
 );
 
-if (process.argv.includes("--swarm")) {
+if (process.argv.includes("--swarm")||process.argv.includes("--hosting-ui")) {
   await (
     await import("./check-swarm.mjs")
   ).testSwarm({ api, addr, sign, handler, wallets });

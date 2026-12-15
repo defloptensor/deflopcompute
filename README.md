@@ -138,3 +138,22 @@ node hosted/check-jobs.mjs https://deflop-market.vercel.app/
 ## Attribution and license
 
 The local integration and the eight diagrams in [docs/images](docs/images/) derive from [reFLOP 0.8.2](https://github.com/reflopai/reflop/tree/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9). See the [upstream README](https://github.com/reflopai/reflop/blob/08ce9a66dcb6813c773c08b08f769e2ef31dc0d9/README.md), [Apache 2.0 license](LICENSE) and [notices](NOTICE).
+
+### Model Hosting
+
+Run the hosted build locally from `market` with Node 24 after installing dependencies.
+
+```sh
+node hosted/build.mjs
+node hosted/local-hosting.mjs
+```
+
+Open [Model Hosting](http://127.0.0.1:8936/#hosting). This loopback server uses an isolated SQLite store and signing secret in `market/private`. It has a separate provider pool from the public site. Solana transactions still use mainnet and require wallet approval.
+
+1. Connect a buyer wallet and sign in. Choose a maximum USDC price per image and optionally pin a provider. Create an endpoint and store the key on your server.
+2. With another wallet, expand **Host MobileNet on your GPU** and start a session. Keep that tab open. Providers review the request, run WebGL inference and sign the result. Relisting ends after five paid jobs, 30 minutes or a closed slot. An already published slot remains available until it is taken, cancelled or expires.
+3. Copy the Developer quickstart. POST JSON to the endpoint using a bearer key. Use action `predict`, a unique `requestId` and a 224 × 224 JPEG data URL under 120 KB. The service and selected provider receive the image.
+4. Poll with action `result` and the returned `job`. At Review, use **Open latest job** to approve payment. A finalized payment releases predictions, the receipt and the transaction signature. A key cannot spend funds. Buyers can decline payment.
+5. Keys expire after 30 days. Each key can create up to 100 jobs with one outstanding request at a time. Reuse the request ID to recover an existing job. Rotation invalidates the previous key and resets the request ID history. The endpoint remains associated with the same wallet and past jobs.
+
+Only the bundled MobileNet model is supported. The provider can see the image. Avoid sensitive data. Test with `node hosted/check-network.mjs --hosting --hosting-ui` for isolated integration tests, or `node hosted/check-hosting-http.mjs` against the running local server for an unsigned-payment test using temporary wallets.

@@ -78,6 +78,29 @@ export async function testSwarm({ api, addr, sign, handler, wallets }) {
       await p.click("#swLogin");
       await p.waitForSelector("#swLogin", { state: "hidden" });
     };
+    if(process.argv.includes("--hosting-ui")){
+      await p.goto("http://localhost:8924/#hosting");
+      await p.waitForSelector("#hosting")
+      await p.click("#wallet");await p.click("#options button");await p.click("#mhLogin")
+      await p.waitForSelector("#mhLogin",{state:"hidden"})
+      if(process.argv.includes("--hosting")){await p.click("#mhLoad");await p.waitForSelector("#mhUrl");await p.click("#mhRotate");await p.waitForSelector("#mhKey")}else await p.click("#mhCreate")
+      await p.waitForSelector("#mhUrl")
+      assert.match(await p.innerText("#mhUrl"),/model=[0-9a-f]{64}/)
+      const key=await p.inputValue("#mhKey")
+      assert(key.startsWith("df_"))
+      await p.click("#mhRotate")
+      await p.waitForFunction(k=>document.querySelector("#mhKey").value!==k,key)
+      await p.click("#mhDisable")
+      await p.waitForSelector("#mhDisable",{state:"hidden"})
+      assert.equal(await p.inputValue("#mhKey"),"")
+      await p.locator("#modelDesk summary").last().click()
+      await p.setInputFiles("#mhFile","hosted/deflop-market/public/deflop-compute.png")
+      await p.waitForFunction(()=>document.querySelector("#mhLabels").textContent.includes("%"),null,{timeout:30000})
+      console.log('Browser GPU preview',await p.innerText('#mhLabels'))
+      await p.setViewportSize({width:390,height:844})
+      assert(await p.evaluate(()=>document.querySelector("#modelDesk").getBoundingClientRect().right<=390))
+      console.log("Hosting UI passed");return
+    }
     await login();
     const offers = await Promise.all(
       [0, 2].map((i) => api(i, "aiOffer", { amount: 10000 + i * 5000 })),
