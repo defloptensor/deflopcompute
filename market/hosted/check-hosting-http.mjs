@@ -3,7 +3,8 @@ import bs58 from "bs58";
 import jpeg from "jpeg-js";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-const site = "http://127.0.0.1:8936",
+import { events } from "./stream-client.mjs";
+const site = "http://127.0.0.1:"+(process.env.DEFLOP_LOCAL_PORT||8936),
   base = site + "/api/exchange";
 async function call(data, auth = "", url = base) {
   const r = await fetch(url, {
@@ -85,6 +86,11 @@ try {
   const review = await call({ action: "result", job: j.job }, key, url);
   assert.equal(review.state, "Review");
   assert(!review.predictions);
+  const [status] = await Array.fromAsync(events(url,{action:"stream",job:j.job},{key}));
+  assert.equal(status.state,"Review");
+  assert.equal(status.settledMicroUSDC,0);
+  assert(!status.predictions);
+  await assert.rejects(Array.fromAsync(events(url,{action:"stream",job:j.job},{key:"bad"})),/key/);
   console.log(
     "HTTP signed GPU inference verified, predictions withheld, no payment",
   );

@@ -691,6 +691,7 @@ async function api(p, auth, delegated) {
   }
   throw new Invalid("Unknown action");
 }
+import {tensorStream,modelStream} from "./streaming.mjs";
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "private, no-store");
   try {
@@ -699,12 +700,20 @@ export default async function handler(req, res) {
         req.headers["content-type"] === "application/json",
     );
     const model=req.query?.model
+    if(model===undefined && req.body.action==="denseStream")
+      return await tensorStream(req.body,res,check);
     if(model!==undefined){
+      if(req.body.action==="stream"){
+        check(req.headers.authorization?.startsWith("Bearer "),"Inference key required.");
+        return await modelStream(req.body,res,check,data=>api({...data,endpoint:model},req.headers.authorization.slice(7)));
+      }
       check(["predict","result"].includes(req.body.action),"Use predict or result.")
       return res.json(await api({...req.body,endpoint:model,action:req.body.action==="predict"?"modelPredict":"modelResult"},req.headers.authorization?.slice(7)))
     }
     res.json(await api(req.body, req.headers.authorization?.slice(7)));
   } catch (e) {
+    if(res.destroyed)return;
+    if(res.headersSent)return res.end(JSON.stringify({type:"error",error:"Stream interrupted. Retry the same request."})+"\n");
     if (!(e instanceof Invalid))
       console.error(
         e.name,

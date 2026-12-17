@@ -75,6 +75,14 @@ async function load() {
   }
 }
 const { handler, predict } = await load();
+async function streamResult(endpoint,job){
+ const frames=[];
+ await handler({method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+sessions[3]},query:{model:endpoint},body:{action:"stream",job}},{
+ setHeader(){},write(line){frames.push(JSON.parse(line));return true},end(){},status(){return this},json(data){frames.push(data)}
+ });
+ assert.equal(frames.length,1);
+ return frames[0];
+}
 const wallets = [0, 1, 2].map(() => nacl.sign.keyPair());
 const sessions = [];
 const addr = (i) => bs58.encode(wallets[i].publicKey);
@@ -181,7 +189,12 @@ await api(
 );
 const review = await api(0, "aiComplete", body(labels, 0));
 assert(review.result.verified);
-if(endpoint)assert(!(await api(3,"modelResult",{endpoint,job:id})).predictions);
+if(endpoint){
+ const frame=await streamResult(endpoint,id);
+ assert.equal(frame.state,"Review");
+ assert.equal(frame.settledMicroUSDC,0);
+ assert(!frame.predictions&&!frame.receipt);
+}
 assert(!JSON.stringify(review).includes(labels[0].label));
 await api(1, "download", { id }, true);
 let finalized = false,
@@ -364,8 +377,14 @@ if(endpoint){
  const result=await api(3,"modelResult",{endpoint,job:id})
  assert.deepEqual(result.predictions,labels)
  assert(result.receipt&&result.transaction)
+ const output=await streamResult(endpoint,id)
+ assert.deepEqual(output.predictions,labels)
+ assert.equal(output.settledMicroUSDC,amount)
+ assert.equal(output.transaction,result.transaction)
+ assert.deepEqual(await streamResult(endpoint,id),output)
  await api(1,"modelManage",{command:"disable"})
  await api(3,"modelResult",{endpoint,job:id},true)
+ assert((await streamResult(endpoint,id)).error)
  console.log("Hosting key scope, cap, replay, verification, paid result and revocation passed")
 }
 assert.deepEqual((await api(-1, "network")).stats, {

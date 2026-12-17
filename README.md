@@ -157,3 +157,44 @@ Open [Model Hosting](http://127.0.0.1:8936/#hosting). This loopback server uses 
 5. Keys expire after 30 days. Each key can create up to 100 jobs with one outstanding request at a time. Reuse the request ID to recover an existing job. Rotation invalidates the previous key and resets the request ID history. The endpoint remains associated with the same wallet and past jobs.
 
 Only the bundled MobileNet model is supported. The provider can see the image. Avoid sensitive data. Test with `node hosted/check-network.mjs --hosting --hosting-ui` for isolated integration tests, or `node hosted/check-hosting-http.mjs` against the running local server for an unsigned-payment test using temporary wallets.
+
+### Tensor Streaming
+
+Build and run from market with `node hosted/build.mjs && node hosted/local-hosting.mjs`.
+Open [Tensor Streaming](http://127.0.0.1:8936/#streaming). Set DEFLOP_LOCAL_PORT to use another port.
+
+The free CPU endpoint accepts integer matrices X and W and a bias vector b. It emits
+one row of max(0, XW + b) at a time. All axes are 1–128 and values must be integers
+from −127 through 127. Each output fits exactly in a JavaScript number. The browser
+recomputes each row before displaying it. The optional JSON upload goes to the server.
+
+```js
+import { verifiedRows, hostedBatch } from "./hosted/stream-client.mjs";
+const url = "http://127.0.0.1:8936/api/exchange";
+const data = {inputs:[[1,2],[3,4]], weights:[[2,1],[1,-2]], bias:[0,1]};
+for await (const row of verifiedRows(url, data)) console.log(row);
+```
+
+For paid MobileNet inference, use the Model Hosting URL and Bearer key on a trusted
+server. Pass an ordered array of JPEG data URLs and a persistent batch ID.
+
+```js
+for await (const event of hostedBatch(modelURL, process.env.DEFLOP_KEY, batchId, images)) {
+  if (event.type === "output") console.log(event.job, event.predictions, event.batchMicroUSDC);
+  else console.log(event.job, event.state);
+}
+```
+
+Each image is a separate signed and CPU-checked provider job. The application receives
+status frames while waiting, then predictions only after wallet approval and finality.
+POST JSON with action "stream" and either requestId plus image, or job for an existing
+job. Responses are newline-delimited JSON. A status with resume=true ends the connection.
+At Review approve the individual job through Remote jobs. For Requested or Pending,
+wait before reconnecting. Rerun the same batch to continue, deduplicating outputs by job.
+Expired or cancelled jobs need a new request ID. Keep the same active key while resuming.
+Settlement totals are USDC-equivalent quotes for finalized jobs in this batch, excluding
+network fees. Stopping the reader does not cancel submitted work or reverse payments.
+The API key cannot authorize a transfer.
+
+Run `node hosted/check-streaming.mjs`, `node hosted/check-network.mjs --hosting`
+(mocked settlement), and `node hosted/check-hosting-http.mjs` (local server and Chrome).

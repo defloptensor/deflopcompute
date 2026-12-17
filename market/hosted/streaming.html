@@ -1,0 +1,114 @@
+<style>
+  #streaming {
+    scroll-margin-top: 96px;
+  }
+  #tensorDesk {
+    display: grid;
+    gap: 18px;
+    overflow-wrap: anywhere;
+  }
+  #tensorDesk .tsRow {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  #tensorDesk button {
+    margin: 0;
+    width: auto;
+  }
+  #tensorDesk p,
+  #tensorDesk h3 {
+    margin: 0;
+  }
+  #tensorDesk small {
+    color: #aaaeb5;
+  }
+  #tensorDesk canvas {
+    width: 100%;
+    height: 180px;
+    background: #0a0d11;
+    border: 1px solid #333840;
+    border-radius: 8px;
+  }
+  #tensorDesk pre {
+    white-space: pre-wrap;
+    font-size: 12px;
+    background: #0a0d11;
+    padding: 14px;
+  }
+  #tensorDesk progress {
+    accent-color: #ff6932;
+    width: 100%;
+  }
+  #tensorDesk .tsRow b {
+    color: #ff7848;
+    font: 13px monospace;
+  }
+  #tensorDesk button:disabled {
+    opacity: 0.5;
+  }
+</style>
+<h2 id="streaming">Tensor Streaming</h2>
+<div class="panel pad" id="tensorDesk">
+  <div class="tsRow">
+    <b>DENSE + RELU</b><small>CPU endpoint · Free · No wallet required</small>
+  </div>
+  <h3>Inspect each row as it arrives</h3>
+  <p>
+    The server computes a row of activations, then your browser checks every
+    value before drawing it. Brighter cells mean stronger activations.
+  </p>
+  <div class="tsRow">
+    <label
+      >Output rows
+      <select id="tsSize">
+        <option>32</option>
+        <option selected>64</option>
+        <option>128</option>
+      </select></label
+    >
+    <button id="tsRun">Stream tensor</button
+    ><button id="tsStop" disabled>Stop</button
+    ><button id="tsSave" disabled>Export JSON</button>
+  </div>
+  <canvas
+    width="960"
+    height="384"
+    id="tsGrid"
+    aria-label="Verified activations"
+  ></canvas>
+  <progress id="tsProgress" value="0" max="64"></progress>
+  <div class="tsRow">
+    <b id="tsCount">0 rows verified</b
+    ><small id="tsTiming">64 output channels</small>
+  </div>
+  <p id="tsNote" role="status">
+    Run the sample or upload a JSON input. Uploaded tensors go to the server.
+  </p>
+  <details>
+    <summary>Use your own tensor</summary>
+    <p>
+      Choose a JSON file with inputs, weights and bias. Use integers from −127
+      to 127 and up to 128 entries per axis. Clear the file to switch back to
+      the sample.
+    </p>
+    <input id="tsFile" type="file" accept=".json" />
+    <pre>{"inputs":[[1,2],[3,4]],"weights":[[2,1],[1,-2]],"bias":[0,1]}</pre>
+  </details>
+  <details>
+    <summary>Stream paid MobileNet inference</summary>
+    <p>
+      Create a key in <a href="#hosting">Model Hosting</a>. Run this example on
+      your server with 224 × 224 JPEG data URLs. Each image uses one provider
+      job at the matched price within your endpoint cap. At Review, approve the
+      verified job in Remote jobs. Retry the same batch ID and images to resume.
+      Deduplicate outputs by job ID.
+    </p>
+    <pre id="tsCode"></pre>
+    <small
+      >Only finalized jobs contribute to the USDC equivalent. Stopping delivery
+      leaves existing jobs intact. No automatic wallet signatures.</small
+    >
+  </details>
+</div>

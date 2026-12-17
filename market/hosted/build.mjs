@@ -25,6 +25,7 @@ for (const [name, img] of Object.entries({
   projection: "benchmark-projection",
 }))
   copy("../docs/images/" + img + "-dark.png", "deflop-" + name + ".png");
+copy("hosted/stream-client.mjs","stream-client.js");
 const wasm = "node_modules/@tensorflow/tfjs-backend-wasm/dist/";
 for (const f of fs.readdirSync(wasm).filter((f) => f.endsWith(".wasm")))
   copy(wasm + f, f);
@@ -65,7 +66,7 @@ html = html
   )
   .replace(
     '<a href="#providers">Provider settings',
-    '<a href="#network">Compute Network</a><a href="#hosting">Model Hosting</a><a href="#swarm">Compute Swarm</a><a href="#autopilot">Autopilot</a><a href="#providers">Provider settings',
+    '<a href="#network">Compute Network</a><a href="#hosting">Model Hosting</a><a href="#streaming">Tensor Streaming</a><a href="#swarm">Compute Swarm</a><a href="#autopilot">Autopilot</a><a href="#providers">Provider settings',
   )
   .replace(
     'href="#providers" data-jump="listing" class="green"',
@@ -92,7 +93,7 @@ html = splice(
   html,
   "<h1>Provider settings",
   "<h2>Host protections",
-  fs.readFileSync("hosted/remote.html", "utf8").replace("<!--pilot-->",fs.readFileSync("hosted/hosting.html","utf8")+fs.readFileSync("hosted/swarm.html","utf8")+fs.readFileSync("hosted/autopilot.html","utf8")) + "<article>",
+  fs.readFileSync("hosted/remote.html", "utf8").replace("<!--pilot-->",fs.readFileSync("hosted/hosting.html","utf8")+fs.readFileSync("hosted/streaming.html","utf8")+fs.readFileSync("hosted/swarm.html","utf8")+fs.readFileSync("hosted/autopilot.html","utf8")) + "<article>",
 );
 html = splice(
   html,
@@ -122,11 +123,11 @@ html = html.replace(
 js = js
   .replace(
     'const id = ["jobs"',
-    'const id = ["#network","#autopilot","#swarm","#hosting"].includes(location.hash) ? "providers" : ["jobs"',
+    'const id = ["#network","#autopilot","#swarm","#hosting","#streaming"].includes(location.hash) ? "providers" : ["jobs"',
   )
   .replace(
     "  scrollTo(0, 0);",
-    'if(["#network","#autopilot","#swarm","#hosting"].includes(location.hash)) $(location.hash.slice(1)).scrollIntoView(); else scrollTo(0,0);',
+    'if(["#network","#autopilot","#swarm","#hosting","#streaming"].includes(location.hash)) $(location.hash.slice(1)).scrollIntoView(); else scrollTo(0,0);',
   );
 js = splice(
   js,
@@ -166,7 +167,7 @@ js = js
     "Browser jobs are free.",
     "Direct payment only. No escrow or automatic refunds.",
   );
-js=js.replace('a.hash === "#" + id','a.hash === (["#network","#autopilot","#swarm","#hosting"].includes(location.hash) ? location.hash : "#" + id)');
+js=js.replace('a.hash === "#" + id','a.hash === (["#network","#autopilot","#swarm","#hosting","#streaming"].includes(location.hash) ? location.hash : "#" + id)');
 js +=
   '\nimport {setupRemote} from "./hosted/remote.js"; const clearRemote=setupRemote({wallet:()=>wallet,account:()=>account,connect:()=>$("wallet").click(),refresh:async id=>{selected=id;await load()}});';
 const examples = ["mm", "mlp", "attention"].map((op) => {

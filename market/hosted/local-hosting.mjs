@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { resolve, extname } from "node:path";
 process.umask(0o077);
-const host = "127.0.0.1:8936",
+const port = Number(process.env.DEFLOP_LOCAL_PORT || 8936), host = "127.0.0.1:"+port,
   site = "http://" + host;
 fs.mkdirSync("private", { recursive: true, mode: 0o700 });
 const file = "private/model-hosting.secret";
@@ -86,4 +86,4 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(400).end();
   }
-}).listen(8936, "127.0.0.1");
+}).listen(port, "127.0.0.1");
