@@ -411,3 +411,7 @@ if (process.argv.includes("--swarm")||process.argv.includes("--hosting-ui")) {
     await import("./check-swarm.mjs")
   ).testSwarm({ api, addr, sign, handler, wallets });
 }
+
+if (process.argv.includes("--pipeline")) {
+  await (await import("./check-pipeline.mjs")).testPipeline({api,addr,handler,wallets})
+}

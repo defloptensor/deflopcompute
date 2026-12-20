@@ -1,3 +1,4 @@
+import { setupPipeline } from "./pipeline.js";
 import {setupStream} from "./stream-ui.js";
 import {setupHosting} from "./hosting.js";
 import {setupSwarm} from "./swarm.js";
@@ -29,6 +30,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     resetHosting();
     swarm.reset();
     resetPilot();
+    resetPipeline();
     resetStake();
     resetImage();
     earned(null);
@@ -493,9 +495,11 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     }
     if (!ai && host && j.status === "Requested") {
       button("Run on browser GPU", () => work(j, false));
-      $("cloudHost").hidden = false;
+      $("cloudHost").hidden = !!j.pipeline;
+      if(!j.pipeline)
       button("Use Modal instead", () => $("cloudSetup").scrollIntoView());
     }
+    if(j.pipeline) line("Tensor Pipeline · supplied input SHA-256 "+j.inputHash);
     if (j.result) {
       const c = j.receipt;
       if (
@@ -701,6 +705,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
     };
     const { compute, verifyResult } = await import("./compute.js");
     let bytes, us, maxError;
+    if(modal && j.pipeline) throw Error("Use the browser GPU for pipeline requests.");
     if (modal) {
       const tokenId = $("mtid").value.trim(),
         secret = $("mtsecret").value.trim();
@@ -732,7 +737,9 @@ export function setupRemote({ account, wallet, refresh, connect }) {
         throw e;
       }
     } else {
-      const result = await compute(q, null);
+      const input=j.pipeline?decode((await api("stageInput",{id:j.id})).input):null;
+      if(input && await hash(input)!==j.inputHash) throw Error("Stage input integrity check failed.");
+      const result = await compute(q, input?.buffer);
       bytes = new Uint8Array(
         result.result.buffer,
         result.result.byteOffset,
@@ -947,6 +954,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  const resetPipeline=setupPipeline({api,check,user:()=>owner,price,hash,decode,encode,sync});
   setupStream();
   const resetHosting=setupHosting({api,check,user:()=>owner,openJob});
   const swarm=setupSwarm({api,check,user:()=>owner,price,openJob,wrap,hash,decode,modelPath,verifiedOutput});

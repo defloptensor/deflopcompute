@@ -1,0 +1,222 @@
+<style>
+  #tp {
+    overflow-wrap: anywhere;
+    --mint: #95efc5;
+  }
+  #tp button {
+    width: auto;
+    margin: 0;
+    font: 12px Jet;
+    padding: 10px 13px;
+  }
+  #tp p {
+    margin: 8px 0;
+    font-size: 14px;
+    color: #bbb;
+  }
+  #tp .tpbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 12px 0;
+  }
+  #tp label {
+    margin: 0;
+    flex: 1;
+    min-width: 112px;
+  }
+  #tp select,
+  #tp input {
+    font: 12px Jet;
+    padding: 9px;
+    min-width: 0;
+  }
+  #tp small,
+  #tpStatus,
+  #tpTotals {
+    font: 12px/1.6 Jet;
+    color: var(--dim);
+  }
+  #tp .tpScroll {
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background:
+      radial-gradient(#303337 1px, transparent 1px) 0 0/18px 18px,
+      #0c0d10;
+  }
+  #tpCanvas {
+    position: relative;
+    min-width: 626px;
+    height: 300px;
+  }
+  #tpCanvas svg {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  #tpCanvas button {
+    position: absolute;
+    touch-action: none;
+    cursor: grab;
+    width: 172px;
+    text-align: left;
+    background: #16191d;
+    border: 1px solid #42454b;
+    height: 92px;
+    color: white;
+    user-select: none;
+    border-radius: 8px;
+  }
+  #tpCanvas button:before,
+  #tpCanvas button:after {
+    content: "";
+    position: absolute;
+    top: 41px;
+    width: 8px;
+    height: 8px;
+    border: 1px solid var(--hot);
+    border-radius: 50%;
+    background: #151617;
+  }
+  #tpCanvas button:before {
+    left: -5px;
+  }
+  #tpCanvas button:after {
+    right: -5px;
+    background: var(--hot);
+  }
+  #tpCanvas button[aria-pressed="true"] {
+    border-color: var(--hot);
+    box-shadow: 0 0 0 3px #ff601c22;
+  }
+  #tpCanvas strong {
+    display: block;
+    font: 600 16px Space;
+    margin: 3px 0;
+  }
+  #tpCanvas em {
+    font: 11px Jet;
+    color: var(--mint);
+  }
+  #tpEdit {
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  #tp .tpEntry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+  }
+  #tp .tpEntry div {
+    flex: 1;
+    min-width: 160px;
+  }
+  #tp .tpEntry small {
+    display: block;
+  }
+  #tp button:disabled {
+    opacity: 0.48;
+  }
+  #tp #tpStatus {
+    color: var(--mint);
+    margin: 12px 0;
+  }
+  #tp #tpRun {
+    background: var(--hot);
+    color: #101010;
+  }
+  #tp details {
+    font-size: 14px;
+    margin: 14px 0;
+  }
+  #tp summary {
+    cursor: pointer;
+  }
+  #tpCanvas .tpPort {
+    position: absolute;
+    right: -11px;
+    top: 34px;
+    width: 24px;
+    height: 24px;
+    cursor: crosshair;
+    z-index: 1;
+  }
+  #tpCanvas .tpPort:hover {
+    border: 1px solid var(--hot);
+    border-radius: 50%;
+  }
+</style>
+<h2 id="pipeline">Tensor Pipeline</h2>
+<div class="panel pad" id="tp">
+  <b>GRAPH EDITOR</b>
+  <p>
+    Drag a stage to move it. Drag its orange dot to a later stage to connect or
+    disconnect it. Select a stage to change its operation, inputs or device.
+    Branches run in parallel. Two inputs are averaged before the next operation.
+  </p>
+  <div class="tpbar">
+    <label
+      >Tensor size<select id="tpSize">
+        <option>128</option>
+        <option>256</option>
+      </select></label
+    >
+    <label
+      >Input seed<input
+        type="number"
+        id="tpSeed"
+        min="0"
+        max="2147483647"
+        value="42"
+    /></label>
+    <label
+      >Input · optional Float32 file<input
+        id="tpFile"
+        type="file"
+        accept=".bin,.f32"
+    /></label>
+  </div>
+  <div class="tpbar">
+    <button id="tpAdd">+ Stage</button><button id="tpLayout">Arrange</button
+    ><button id="tpCpu">Use CPU for all</button
+    ><button id="tpReset">Reset graph</button>
+  </div>
+  <div class="tpScroll"><div id="tpCanvas"></div></div>
+  <div id="tpEdit"></div>
+  <details>
+    <summary>Use independent GPU providers</summary>
+    <p>
+      Sign in, pair a separate provider invitation for each remote stage, then
+      load your pairs here. Each provider receives its stage input through the
+      service. Use non-sensitive data only.
+    </p>
+    <div class="tpbar">
+      <button id="tpLogin">Sign in</button
+      ><button id="tpPair">Pair a provider</button
+      ><button id="tpLoad">Load paired jobs</button>
+    </div>
+    <p>
+      Keep this tab open. Each provider must run their job. Review and approve
+      payment separately in Remote jobs, then resume here. Only finalized
+      payments unlock remote outputs. Resetting the graph does not cancel
+      submitted jobs.
+    </p>
+  </details>
+  <div id="tpTotals"></div>
+  <div class="tpbar">
+    <button id="tpRun">Run pipeline</button
+    ><button id="tpSave" disabled>Export receipt</button>
+  </div>
+  <div id="tpStatus" role="status"></div>
+  <div id="tpResults"></div>
+  <small
+    >Float32 · Each stage uses seeded weights. CPU checks compare every element.
+    The graph runs in this tab. Local reports are unsigned. Remote stages
+    include the service receipt and payment reference when available.</small
+  >
+</div>

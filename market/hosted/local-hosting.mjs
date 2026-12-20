@@ -1,3 +1,4 @@
+import network from "./network.cjs";
 import { build } from "esbuild";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -45,12 +46,17 @@ createServer(async (req, res) => {
     const u = new URL(req.url, site);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Frame-Options", "DENY");
+    if (req.method === "GET" && u.pathname === "/api/network"){
+      res.status=(code)=>{res.statusCode=code;return res}
+      res.json=(data)=>{res.setHeader("Content-Type","application/json");res.end(JSON.stringify(data))}
+      return await network(req,res)
+    }
     if (req.method === "POST" && u.pathname === "/api/exchange") {
       let b = "";
       req.setEncoding("utf8");
       for await (const chunk of req) {
         b += chunk;
-        if (b.length > 230000) return res.writeHead(413).end();
+        if (b.length > 1500000) return res.writeHead(413).end();
       }
       req.body = JSON.parse(b);
       req.query = Object.fromEntries(u.searchParams);

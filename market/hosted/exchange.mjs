@@ -106,7 +106,7 @@ const index = (w, id) => root(w) + id + ".json";
 const slot = (id) => "v1/pair/" + id + ".json";
 const digest = (b) => hash(b).toString("hex");
 const pub = (j) => {
-  const { inviteHash, intent, imagePath, labels, ...rest } = j;
+  const { inviteHash, intent, pipeBytes, imagePath, labels, ...rest } = j;
   return rest;
 };
 function receipt(j) {
@@ -119,6 +119,14 @@ function receipt(j) {
       nacl.sign.detached(Buffer.from(payload), kp.secretKey),
     ),
   };
+}
+function pipelineTensor(encoded,n,expected){
+  check(typeof encoded==="string" && encoded.length===4*Math.ceil(n*n*4/3),"Incorrect stage input size.");
+  const bytes=Buffer.from(encoded,"base64");
+  check(bytes.length===n*n*4 && digest(bytes)===expected,"Stage input hash mismatch.");
+  const x=new Float32Array(Uint8Array.from(bytes).buffer);
+  check(x.every(Number.isFinite),"Non-finite input.");
+  return x;
 }
 function reference(j) {
   const n = j.n,
@@ -138,7 +146,7 @@ function reference(j) {
       }
     return c;
   }
-  const x = make(),
+  const x = j.pipeline ? pipelineTensor(j.pipeBytes,n,j.inputHash) : make(),
     w = make(),
     y = mul(x, w);
   if (j.op === "mm") return y;
@@ -460,9 +468,14 @@ async function api(p, auth, delegated) {
     }
     return pub(j);
   }
+  if (a === "stageInput") {
+    check(host && j.status==="Requested" && j.pipeline && j.expires>Date.now(),"Stage unavailable.");
+    return {input:j.pipeBytes};
+  }
   if (a === "cancel") {
     check(["Open", "Paired", "Requested"].includes(j.status));
     j.status = "Cancelled";
+    delete j.pipeBytes;
     const out = await commit();
     if (ai) await takeDown(j);
     return out;
@@ -486,6 +499,11 @@ async function api(p, auth, delegated) {
       Number.isSafeInteger(p.cap) && amount <= p.cap && p.amount === amount,
       "Check your price and USDC limit.",
     );
+    if (p.pipeline !== undefined) {
+      check(p.pipeline===true && p.n<=256 && p.steps===1 && j.protocol===1);
+      pipelineTensor(p.input,p.n,p.inputHash);
+      Object.assign(j,{pipeline:true,inputHash:p.inputHash,pipeBytes:p.input});
+    }
     if (j.protocol === 1) j.shares = split(amount);
     Object.assign(j, {
       n: p.n,
@@ -514,13 +532,14 @@ async function api(p, auth, delegated) {
     for (let i = 0; i < ref.length; i++) {
       const delta = Math.abs(ref[i] - b.readFloatLE(i * 4));
       check(
-        delta <= 0.0001 + 0.001 * Math.abs(ref[i]),
+        Number.isFinite(delta) && delta <= 0.0001 + 0.001 * Math.abs(ref[i]),
         "Output failed CPU verification.",
       );
       maxError = Math.max(maxError, delta);
     }
     check(Number.isSafeInteger(p.us) && p.us >= 0);
     const sha256 = digest(b);
+    delete j.pipeBytes;
     j.result = { sha256, us: p.us, maxError };
     j.verifiedAt = Date.now();
     j.status = "Review";
