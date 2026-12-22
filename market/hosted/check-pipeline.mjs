@@ -97,6 +97,7 @@ export async function testPipeline({ api, addr, handler, wallets }) {
       ids.push(id);
     }
     const buyer = await page(1);
+    await buyer.check("#tpPersist");
     await buyer.click("#tp summary");
     await buyer.click("#tpLoad");
     await buyer.waitForFunction(() =>
@@ -112,8 +113,37 @@ export async function testPipeline({ api, addr, handler, wallets }) {
       console.log(await buyer.innerText("#tpResults"));
     }
     await run();
-    for (const [index, id] of ids.entries()) {
-      if (index === 2) await run();
+    for (let [index, id] of ids.entries()) {
+      if (index === 2) {
+        await run();
+        // Restore a partial checkpoint before moving the unfinished third job.
+        await buyer.click("#tpReset");
+        await buyer.selectOption("#tpProfile", "wallet");
+        await buyer.click("#tpRestore");
+        await buyer.waitForSelector("#tpSave:enabled");
+        assert.match(await buyer.innerText("#tpRecovery"), /Restored 2/);
+        const replacement = await api(2, "offer", { rate: 10000000 });
+        await api(1, "pair", {
+          id: replacement.id,
+          pin: replacement.code.split(".")[1],
+        });
+        await buyer
+          .locator("#tpResults .tpEntry")
+          .nth(2)
+          .getByText("Find backup")
+          .click();
+        await buyer.selectOption("#tpBackup3", replacement.id);
+        await buyer.click("#tpSwitch3");
+        await buyer.waitForSelector("#tpRun:enabled");
+        assert.equal((await api(1, "status", { id })).status, "Cancelled");
+        id = ids[index] = replacement.id;
+        hosts[index] = 2;
+        await run();
+        assert.equal(
+          (await api(1, "status", { id: replacement.id })).status,
+          "Requested",
+        );
+      }
       const host = hosts[index];
       const job = await api(host, "status", { id });
       assert.equal(job.status, "Requested");
@@ -129,6 +159,15 @@ export async function testPipeline({ api, addr, handler, wallets }) {
       await idle(provider);
       console.log((await provider.innerText("#remoteInfo")).slice(0, 160));
       assert.equal((await api(1, "status", { id })).status, "Review");
+      if (index === 0) {
+        await buyer
+          .locator("#tpResults .tpEntry")
+          .first()
+          .getByText("Find backup")
+          .click();
+        await buyer.waitForSelector("#tpRun:enabled");
+        assert.match(await buyer.innerText("#tpStatus"), /cannot be moved/);
+      }
       await api(1, "download", { id }, true);
       await api(host, "stageInput", { id }, true);
       const { wire, paymentPermit } = await api(1, "prepare", { id });
@@ -151,6 +190,13 @@ export async function testPipeline({ api, addr, handler, wallets }) {
     assert.equal(report.stages[3].inputHash, report.stages[2].outputHash);
     assert.equal(report.paid, report.total);
     assert(report.paid > 0);
+    assert.deepEqual(report.reusedStages.sort(), [1, 2]);
+    assert.equal(report.recoveries[0].stage, 3);
+    assert.equal(report.providerEarnings[addr(0)], report.stages[0].net);
+    assert.equal(
+      report.providerEarnings[addr(2)],
+      report.stages[1].net + report.stages[2].net,
+    );
     const floats = await Promise.all(
       ids
         .slice(0, 2)

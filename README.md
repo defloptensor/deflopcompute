@@ -198,3 +198,13 @@ The API key cannot authorize a transfer.
 
 Run `node hosted/check-streaming.mjs`, `node hosted/check-network.mjs --hosting`
 (mocked settlement), and `node hosted/check-hosting-http.mjs` (local server and Chrome).
+
+### GPU Fault Recovery
+
+Open [GPU Fault Recovery](https://deflop.live/#recovery) in Tensor Pipeline. Browser GPU failures retry on the local CPU. Completed stages remain in memory. Enable device checkpoints before running to save the latest graph, input, verified Float32 outputs and job references in IndexedDB. Each origin has one local slot and one per signed-in buyer. Data is not encrypted at rest. Use a trusted browser, delete sensitive checkpoints afterwards and avoid concurrent runs in the same profile.
+
+After a reload choose the original profile and restore. The app checks hashes, dependencies, CPU references and remote payment records before reusing results. Resume explicitly to dispatch unfinished work. A checkpoint is a stage boundary, not an instruction-level GPU snapshot.
+
+For a stalled remote job, pair a second provider and select **Find backup**, or choose a local device. Moving a stage requires confirmation and cancellation of the unfinished request. Payment review and settled jobs cannot be moved. Waiting time alone does not establish a disconnection. The browser checks pending requests every 30 seconds while visible. Export the receipt to inspect reassignment history and per-provider earnings.
+
+From `market/`, build with `node hosted/build.mjs`, then run `node hosted/check-network.mjs --pipeline` for the isolated paired-provider integration test with mocked RPC and storage. Run `node hosted/check-recovery.mjs https://deflop.live` to interrupt a worker in a temporary browser profile, restore after reload and check deletion. This test uses local tensors and no wallet.

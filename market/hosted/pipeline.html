@@ -201,12 +201,47 @@
       ><button id="tpLoad">Load paired jobs</button>
     </div>
     <p>
-      Keep this tab open. Each provider must run their job. Review and approve
-      payment separately in Remote jobs, then resume here. Only finalized
-      payments unlock remote outputs. Resetting the graph does not cancel
-      submitted jobs.
+      Enable checkpoints before running to recover after a reload. Each provider
+      must run their job. Review and approve payment separately in Remote jobs,
+      then resume here. Only finalized payments unlock remote outputs. Resetting
+      the graph does not cancel submitted jobs.
     </p>
   </details>
+  <div
+    id="recovery"
+    style="
+      scroll-margin-top: 90px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px;
+      margin: 18px 0;
+    "
+  >
+    <b>GPU Fault Recovery</b>
+    <p>
+      Verified stages survive a failed worker. A failed browser GPU stage
+      retries on CPU. For an interrupted provider, choose a replacement below
+      and resume.
+    </p>
+    <label
+      ><input type="checkbox" id="tpPersist" style="width: auto" /> Save
+      checkpoints on this device</label
+    >
+    <p>
+      Stores the input, verified tensors and job references in this browser,
+      replacing the last run for this profile. Use a trusted device. No wallet
+      keys are saved.
+    </p>
+    <div class="tpbar">
+      <select id="tpProfile" aria-label="Checkpoint profile">
+        <option value="browser">Local run</option>
+        <option value="wallet">Signed-in buyer</option>
+      </select>
+      <button id="tpRestore">Restore checkpoint</button
+      ><button id="tpClear">Delete checkpoint</button>
+    </div>
+    <small id="tpRecovery" role="status">In-memory recovery active</small>
+  </div>
   <div id="tpTotals"></div>
   <div class="tpbar">
     <button id="tpRun">Run pipeline</button

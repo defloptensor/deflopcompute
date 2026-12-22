@@ -1,3 +1,10 @@
+import {
+  readCheckpoint,
+  removeCheckpoint,
+  storeCheckpoint,
+  restoreCheckpoint,
+  stageInput,
+} from "./recovery.js";
 import { split } from "./constants.mjs";
 import nacl from "tweetnacl";
 import bs58 from "bs58";
@@ -77,6 +84,275 @@ export function setupPipeline({
     epoch = 0;
   const info = (s) => (el("Status").textContent = s);
   const by = (id) => graph.find((t) => t.id === id);
+  let writes = Promise.resolve();
+  const recovery = (message) => (el("Recovery").textContent = message);
+  function persist(r) {
+    if (!r.persist || r !== run) return Promise.resolve();
+    const snapshot = structuredClone(r);
+    writes = writes
+      .then(() => storeCheckpoint(snapshot, hash))
+      .then(() => {
+        if (r === run)
+          recovery(
+            "Saved on device · " +
+              snapshot.done.size +
+              "/" +
+              snapshot.stages.length +
+              " verified · " +
+              (r.buyer ? "Signed-in buyer" : "Local run"),
+          );
+      })
+      .catch(() => {
+        if (r === run)
+          recovery(
+            "Storage unavailable. Keep this tab open. No new checkpoint saved.",
+          );
+      });
+    return writes;
+  }
+  function profile() {
+    if (el("Profile").value === "browser") return null;
+    check();
+    return user();
+  }
+  el("Clear").onclick = async () => {
+    try {
+      const buyer = profile();
+      if (
+        !confirm(
+          "Delete this profile’s saved checkpoint? Remote jobs and payments are unchanged.",
+        )
+      )
+        return;
+      if (run?.buyer === buyer) run.persist = false;
+      await writes;
+      await removeCheckpoint(buyer);
+      el("Persist").checked = false;
+      recovery("Checkpoint deleted. In-memory recovery active.");
+    } catch (e) {
+      recovery(e.message);
+    }
+  };
+  el("Restore").onclick = async () => {
+    const rev = epoch;
+    try {
+      if (
+        run &&
+        !confirm(
+          "Replace the current graph with the saved checkpoint? Remote jobs remain unchanged.",
+        )
+      )
+        return;
+      busy = true;
+      lock();
+      const buyer = profile();
+      recovery("Checking tensor hashes, dependencies and CPU references…");
+      await writes;
+      const r = await restoreCheckpoint(
+        await readCheckpoint(buyer),
+        buyer,
+        hash,
+        async (t, input, out, n) => {
+          if (t.provider) {
+            const j = await api("status", { id: t.device });
+            confirmed(j, t, { buyer, n }, t.inputHash);
+            if (
+              j.status !== "Paid" ||
+              !j.tx?.pay ||
+              t.tx !== j.tx.pay ||
+              j.result.sha256 !== t.outputHash ||
+              !j.receipt ||
+              j.receipt.signer !== t.receipt?.signer ||
+              !nacl.sign.detached.verify(
+                new TextEncoder().encode(j.receipt.payload),
+                bs58.decode(j.receipt.signature),
+                bs58.decode(j.receipt.signer),
+              ) ||
+              j.receipt.signature !== t.receipt?.signature ||
+              j.receipt?.payload !== t.receipt?.payload
+            )
+              throw Error("Remote settlement mismatch.");
+          }
+          await worker(
+            { op: t.op, n, seed: t.seed, steps: 1, alias: "cpu" },
+            input,
+            out,
+          );
+        },
+      );
+      if (rev !== epoch) return;
+      r.persist = true;
+      r.recoveredAt = new Date().toISOString();
+      r.reusedStages = [...r.done.keys()];
+      const complete = r.done.size === r.stages.length;
+      if (!complete) delete r.finishedAt;
+      else r.finishedAt ??= r.recoveredAt;
+      run = r;
+      graph = r.stages.map(({ id, op, device, parents }) => ({
+        id,
+        op,
+        device,
+        parents,
+      }));
+      pairs = r.stages
+        .filter((t) => t.provider)
+        .map((t) => ({ id: t.device, rate: t.rate, provider: t.provider }));
+      selected = graph[0].id;
+      el("File").value = "";
+      el("Size").value = r.n;
+      el("Seed").value = r.seed;
+      el("Persist").checked = true;
+      el("Run").textContent = complete ? "Edit pipeline" : "Resume pipeline";
+      layout();
+      render();
+      recovery("Restored " + r.done.size + " verified stages · " + r.source);
+      info(
+        complete
+          ? "Recovered completed run. Export the receipt or tensors."
+          : "Review pending stages before resuming. No requests submitted.",
+      );
+    } catch (e) {
+      recovery(e.message);
+    } finally {
+      busy = false;
+      lock();
+    }
+  };
+  async function replaceStage(r, t) {
+    if (busy || run !== r || r.done.has(t.id)) return;
+    try {
+      busy = true;
+      lock();
+      check();
+      if (user() !== r.buyer) throw Error("Sign in as the original buyer.");
+      const old = await api("status", { id: t.device });
+      if (
+        old.id !== t.device ||
+        old.provider !== t.provider ||
+        old.buyer !== r.buyer ||
+        !["Paired", "Requested", "Cancelled"].includes(old.status)
+      )
+        throw Error(
+          "This job cannot be moved. Review its result or settlement.",
+        );
+      if (old.status === "Requested") confirmed(old, t, r, t.inputHash);
+      const available = (await api("list")).ids.filter(
+        (id) => !r.stages.some((s) => s.device === id),
+      );
+      const choices = [];
+      for (let i = 0; i < available.length; i += 4) {
+        const list = await Promise.allSettled(
+          available.slice(i, i + 4).map((id) => api("status", { id })),
+        );
+        for (const { value: j } of list)
+          if (
+            j?.buyer === r.buyer &&
+            j.protocol === 1 &&
+            j.status === "Paired" &&
+            j.expires > Date.now() &&
+            j.provider !== t.provider
+          )
+            choices.push(j);
+      }
+      if (run !== r) return;
+      const select = el("Backup" + t.id);
+      select.replaceChildren(
+        new Option("Browser CPU · Free", "cpu"),
+        new Option("Browser GPU · Free", "webgl"),
+      );
+      for (const j of choices)
+        select.add(
+          new Option(
+            short(j.provider) +
+              " · " +
+              price(Math.ceil((t.flops * j.rate) / 1e12)),
+            j.id,
+          ),
+        );
+      select.hidden = false;
+      const apply = el("Switch" + t.id);
+      apply.hidden = false;
+      apply.onclick = async () => {
+        if (busy || run !== r || r.done.has(t.id)) return;
+        const next = choices.find((j) => j.id === select.value);
+        if (
+          !confirm(
+            "Move stage " +
+              t.id +
+              " to " +
+              (next
+                ? next.provider +
+                  " for " +
+                  price(Math.ceil((t.flops * next.rate) / 1e12))
+                : "the local " + select.value) +
+              "? This cancels the old unfinished job. Resume to send input.",
+          )
+        )
+          return;
+        try {
+          busy = true;
+          lock();
+          check();
+          if (user() !== r.buyer) throw Error("Original buyer required.");
+          if (next) {
+            const j = await api("status", { id: next.id });
+            if (
+              j.buyer !== r.buyer ||
+              j.status !== "Paired" ||
+              j.rate !== next.rate ||
+              j.provider !== next.provider ||
+              j.expires <= Date.now()
+            )
+              throw Error("Replacement unavailable.");
+          }
+          if (run !== r) return;
+          if (old.status !== "Cancelled") {
+            const cancelled = await api("cancel", { id: t.device });
+            if (cancelled.status !== "Cancelled")
+              throw Error("Cancellation not confirmed.");
+          }
+          if (run !== r) return;
+          if (next) pairs.push(next);
+          const g = by(t.id);
+          g.device = next?.id || select.value;
+          (r.recoveries ??= []).push({
+            stage: t.id,
+            from: t.device,
+            to: g.device,
+            at: new Date().toISOString(),
+            reason: "Reassigned",
+          });
+          Object.assign(t, quote(g), {
+            device: g.device,
+            status: "Queued",
+            submitted: false,
+          });
+          delete t.error;
+          delete t.startedAt;
+          delete t.receipt;
+          r.reconfirm = true;
+          await persist(r);
+          if (run === r) {
+            render();
+            info("Stage reassigned. Resume pipeline to continue.");
+          }
+        } catch (e) {
+          info(e.message);
+        } finally {
+          busy = false;
+          lock();
+        }
+      };
+      info(
+        choices.length + " alternate paired providers. Choose a device below.",
+      );
+    } catch (e) {
+      info(e.message);
+    } finally {
+      busy = false;
+      lock();
+    }
+  }
   function invalidate() {
     run = null;
     el("Results").replaceChildren();
@@ -86,6 +362,8 @@ export function setupPipeline({
   }
   function reset() {
     epoch++;
+    el("Persist").checked = false;
+    recovery("In-memory recovery active");
     pairs = [];
     selected = 1;
     graph = ["mm", "mlp", "attention", "mm"].map((op, i) => ({
@@ -436,6 +714,11 @@ export function setupPipeline({
       el(k).disabled = busy || !!run;
     el("Reset").disabled = el("Run").disabled = el("Layout").disabled = busy;
     el("Save").disabled = busy || !run;
+    el("Restore").disabled =
+      el("Profile").disabled =
+      el("Clear").disabled =
+        busy;
+    el("Persist").disabled = busy || !!run;
     editor();
   }
   function render() {
@@ -464,6 +747,13 @@ export function setupPipeline({
           t.maxError.toExponential(2) +
           " · SHA-256 " +
           short(t.outputHash);
+      const moves = run.recoveries?.filter((x) => x.stage === t.id);
+      if (moves?.length)
+        line.textContent +=
+          " · Recovered from " +
+          (moves.at(-1).from === "webgl"
+            ? "browser GPU"
+            : short(moves.at(-1).from));
       if (t.error) line.textContent += " · " + t.error;
       text.append(line);
       entry.append(text);
@@ -483,6 +773,24 @@ export function setupPipeline({
             info(e.message);
           }
         });
+      if (
+        t.provider &&
+        !run.done.has(t.id) &&
+        !t.tx &&
+        !t.receipt &&
+        ["Awaiting GPU", "Stopped", "Queued", "Running"].includes(t.status)
+      ) {
+        const ownerRun = run;
+        button("Find backup", () => replaceStage(ownerRun, t));
+        const select = document.createElement("select"),
+          apply = document.createElement("button");
+        select.id = "tpBackup" + t.id;
+        select.setAttribute("aria-label", "Backup for stage " + t.id);
+        apply.id = "tpSwitch" + t.id;
+        apply.textContent = "Move stage";
+        select.hidden = apply.hidden = true;
+        entry.append(select, apply);
+      }
       if (run.done.has(t.id))
         button("Download F32", () =>
           save(run.done.get(t.id), "stage-" + t.id + ".f32"),
@@ -502,8 +810,27 @@ export function setupPipeline({
     t.inputHash = await hash(input);
     guard();
     let result;
-    if (!t.provider) result = await worker(q, input);
-    else {
+    if (!t.provider) {
+      try {
+        result = await worker(q, input);
+      } catch (error) {
+        guard();
+        if (t.device !== "webgl") throw error;
+        t.status = "Retrying on CPU";
+        render();
+        result = await worker({ ...q, alias: "cpu" }, input);
+        guard();
+        (r.recoveries ??= []).push({
+          stage: t.id,
+          from: "webgl",
+          to: "cpu",
+          at: new Date().toISOString(),
+          reason: error.message,
+        });
+        by(t.id).device = t.device = "cpu";
+        recovery("GPU failed · Stage " + t.id + " recovered on CPU");
+      }
+    } else {
       check();
       if (user() !== r.buyer) throw Error("Sign in as the original buyer.");
       let j = await api("status", { id: t.device });
@@ -585,6 +912,8 @@ export function setupPipeline({
     });
     guard();
     r.done.set(t.id, values);
+    await persist(r);
+    guard();
     render();
   }
   el("Run").onclick = async () => {
@@ -648,6 +977,7 @@ export function setupPipeline({
         const inputHash = await hash(input);
         if (rev !== epoch) return;
         run = {
+          persist: el("Persist").checked,
           version: 1,
           n,
           seed,
@@ -661,6 +991,34 @@ export function setupPipeline({
         };
       }
       const r = run;
+      if (r.recoveredAt || r.reconfirm) {
+        const pending = r.stages.filter((t) => t.provider && !r.done.has(t.id));
+        if (pending.length) {
+          check();
+          if (user() !== r.buyer) throw Error("Sign in as the original buyer.");
+          if (
+            !confirm(
+              "Resume these remote stages and share input tensors for unfinished requests? Payment remains separate.\n" +
+                pending
+                  .map(
+                    (t) =>
+                      "Stage " +
+                      t.id +
+                      " · " +
+                      t.provider +
+                      " · " +
+                      price(t.amount),
+                  )
+                  .join("\n"),
+            )
+          )
+            return;
+        }
+        r.reconfirm = false;
+      }
+      el("Profile").value = r.buyer ? "wallet" : "browser";
+      await persist(r);
+      if (run !== r) return;
       info("Checking stage outputs against CPU references…");
       render();
       const promises = new Map();
@@ -671,8 +1029,7 @@ export function setupPipeline({
             if (r.done.has(t.id)) return;
             await Promise.all(t.parents.map((id) => promises.get(id)));
             if (run !== r || !t.parents.every((id) => r.done.has(id))) return;
-            const [a, b] = t.parents.map((id) => r.done.get(id));
-            const input = b ? a.map((x, i) => (x + b[i]) / 2) : a || r.input;
+            const input = stageInput(r, t);
             try {
               await dispatch(r, t, input);
             } catch (e) {
@@ -686,6 +1043,8 @@ export function setupPipeline({
       if (run !== r) return;
       const done = r.done.size === r.stages.length;
       if (done) r.finishedAt = new Date().toISOString();
+      await persist(r);
+      if (run !== r) return;
       info(
         done
           ? "All " +
@@ -727,6 +1086,54 @@ export function setupPipeline({
       "deflop-pipeline.json",
     );
   };
+  // Read-only monitoring. Never cancel or replace a provider on a timeout alone.
+  let polling = false;
+  setInterval(async () => {
+    const r = run;
+    if (
+      !r ||
+      busy ||
+      polling ||
+      document.hidden ||
+      r.finishedAt ||
+      !r.buyer ||
+      user() !== r.buyer
+    )
+      return;
+    const waiting = r.stages.filter((t) => t.status === "Awaiting GPU");
+    if (!waiting.length) return;
+    polling = true;
+    try {
+      for (const t of waiting) {
+        const j = await api("status", { id: t.device });
+        if (run !== r || busy || j.id !== t.device) return;
+        if (
+          j.status === "Cancelled" ||
+          (j.status === "Requested" && j.expires <= Date.now())
+        ) {
+          t.status = "Stopped";
+          t.error = "Provider request cancelled or expired. Find a backup.";
+          render();
+          await persist(r);
+        } else if (j.status !== "Requested") {
+          info(
+            "Stage " + t.id + " updated · Resume to check result and payment.",
+          );
+        } else if (Date.now() - Date.parse(t.startedAt) > 90000) {
+          info(
+            "Stage " +
+              t.id +
+              " has been waiting over 90 seconds. Keep waiting or find a backup.",
+          );
+        }
+      }
+    } catch {
+      if (run === r && !busy)
+        info("Provider status unavailable. Retry before moving a stage.");
+    } finally {
+      polling = false;
+    }
+  }, 30000);
   reset();
   return () => {
     reset();
