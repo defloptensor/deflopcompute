@@ -1,0 +1,157 @@
+<style>
+  #speculative {
+    scroll-margin-top: 92px;
+  }
+  #specLab {
+    display: grid;
+    gap: 18px;
+  }
+  #specLab button {
+    width: auto;
+    margin: 0;
+  }
+  #specLab p {
+    margin: 0;
+  }
+  #specLab .spStage #spPixels button {
+    margin: 0;
+    width: 100%;
+  }
+  #specLab .spFlex {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  #specLab .spFlex b {
+    margin-right: auto;
+  }
+  #specLab .spStage {
+    display: grid;
+    grid-template-columns: 124px 1fr;
+    align-items: center;
+    gap: 8px;
+    background: #101113;
+    border: 1px solid var(--line);
+    padding: 14px;
+    border-radius: 10px;
+  }
+  #spPixels {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 3px;
+    margin-top: 12px;
+  }
+  #spPixels button {
+    width: 100%;
+    padding: 0;
+    aspect-ratio: 1;
+    border: 0;
+    border-radius: 3px;
+    background: #303135;
+    min-height: 0;
+  }
+  #spPixels button[aria-pressed="true"] {
+    background: #ff6027;
+  }
+  #spGraph {
+    width: 100%;
+    min-width: 0;
+    display: block;
+  }
+  #specLab label {
+    font-size: 13px;
+  }
+  #specLab select {
+    width: auto;
+  }
+  #specLab .spStats {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+  #specLab .spStats div {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+  #specLab output {
+    display: block;
+    font: 14px/1.6 monospace;
+    color: #ff864f;
+  }
+  #spStatus {
+    overflow-wrap: anywhere;
+  }
+  #spImport {
+    max-width: 100%;
+  }
+  @media (max-width: 620px) {
+    #specLab .spStage {
+      grid-template-columns: 1fr;
+      padding: 6px;
+    }
+    #spPixels {
+      width: 90px;
+      margin: auto;
+    }
+    #specLab .spStats {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+<h2 id="speculative">Neural Speculative Execution</h2>
+<div id="specLab" class="panel pad">
+  <div class="spFlex">
+    <b>DIGIT CLASSIFIER</b><small>Local CPU workers · Free</small>
+  </div>
+  <p>
+    Edit the pixels or choose a digit. Ten neural classifiers compete. A branch
+    stops when its highest possible score falls below another branch’s
+    guaranteed minimum.
+  </p>
+  <div class="spFlex">
+    <label
+      >Digit
+      <select id="spDigit"></select></label
+    ><label
+      >Units per round
+      <select id="spStep">
+        <option>4</option>
+        <option>8</option>
+        <option>16</option>
+      </select></label
+    ><button id="spRun">Run comparison</button>
+  </div>
+  <div class="spStage">
+    <div><div id="spPixels"></div></div>
+    <canvas
+      id="spGraph"
+      width="900"
+      height="620"
+      aria-label="Candidate paths showing units evaluated and pruning decisions"
+    ></canvas>
+  </div>
+  <div class="spFlex">
+    <b id="spRound">10 candidates · 48 units each</b
+    ><button id="spReplay" disabled>Replay</button>
+  </div>
+  <div class="spStats">
+    <div>Speculative<output id="spFast">—</output></div>
+    <div>Full execution<output id="spFull">—</output></div>
+  </div>
+  <div id="spStatus" role="status">
+    Run both paths to compare predictions and work.
+  </div>
+  <div class="spFlex">
+    <button id="spSave" disabled>Export receipt</button
+    ><label
+      >Verify receipt <input id="spImport" type="file" accept=".json"
+    /></label>
+  </div>
+  <small
+    >Trained on synthetic 5 × 7 glyphs. Work counts multiply-accumulates (MACs),
+    excluding bounds and scheduling. Wall times include worker messaging,
+    excluding warm-up and visual replay. Less arithmetic can still take longer.
+    Receipts are unsigned and checked by recomputation.</small
+  >
+</div>

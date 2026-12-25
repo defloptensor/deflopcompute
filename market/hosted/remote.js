@@ -1,3 +1,4 @@
+import {setupSpec} from "./spec-ui.mjs";
 import { setupPipeline } from "./pipeline.js";
 import {setupStream} from "./stream-ui.js";
 import {setupHosting} from "./hosting.js";
@@ -954,6 +955,7 @@ export function setupRemote({ account, wallet, refresh, connect }) {
       render(await api("status", { id: j.id }));
     }
   }
+  setupSpec();
   const resetPipeline=setupPipeline({api,check,user:()=>owner,price,hash,decode,encode,sync});
   setupStream();
   const resetHosting=setupHosting({api,check,user:()=>owner,openJob});
